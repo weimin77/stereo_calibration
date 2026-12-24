@@ -60,6 +60,22 @@ python run.py --port 8000 --demo
 5. 在“立体校正预览”中选择样本、拖动 alpha 检查极线和视差。
 6. 导出 JSON 或 OpenCV YAML 参数文件。
 
+## 平台说明：Windows 与 WSL
+
+后端必须运行在**能直接访问相机的那台系统**上：
+
+- **Windows**：直接运行 `python run.py`，设备列表通过 PnP 枚举显示相机真实名称（如 `icspring camera (Camera 0)`），采集使用 DirectShow 后端。
+- **WSL2（本方法验环境）**：WSL 内没有 `/dev/video*` 与 USB 总线，无法访问 Windows 主机上的 USB 相机。后端运行在 WSL 时浏览器页面会给出黄色提示并列出 Windows 检测到的相机；此时请在 Windows 侧安装依赖并运行 `python run.py`，再访问 `http://localhost:8000`。
+- **Linux 原生**：相机需出现在 `/dev/video*` 中（`lsusb`、`v4l2-ctl --list-devices` 可检查），当前用户需属于 `video` 组，内核需加载 `uvcvideo`。
+
+排查设备时可直接运行（不启动服务）：
+
+```bash
+python run.py --list-devices
+```
+
+输出包含 `devices`（可选项）与 `diagnostics`（`platform`、`is_wsl`、`camera_count`、`host_cameras`、`hint`）。WSL 下会通过 PowerShell 互操作列出 Windows 主机检测到的相机名称。
+
 ## 标定模型与误差说明
 
 - 坐标系：棋盘格坐标系原点在左上角第一个内角点，Z=0 平面，单位为 mm（方格边长）。
@@ -97,7 +113,8 @@ python -m pytest
 
 ## 未验证事项 / 使用限制
 
-- 本环境无 `/dev/video*` 真实相机，**真实 USB 相机的打开、分辨率设置、拔插重连与双相机同时取流未做真机验证**；仅验证了打开不存在设备时的错误上报与自动重试。虚拟相机与真实相机共用同一套会话/检测/采集逻辑。
+- **真实 USB 相机尚未在真机上验证**：最初开发环境为 WSL2，无法访问 `/dev/video*`（仅验证了打开不存在设备时的错误上报与自动重试，以及 Windows 主机的 PnP 相机枚举）。虚拟相机与真实相机共用同一套会话/检测/采集逻辑。
+- Windows 下相机索引与 PnP 名称的顺序可能不完全一致，请分别选择左右设备并确认预览画面。
 - 左右相机为软件时间戳配对（非硬件触发同步）。静态棋盘格下帧时间差阈值（默认 80 ms）足够；运动较快时请提高帧率、降低分辨率或保持棋盘格静止，避免左右帧姿态不一致导致重投影误差变大。
 - 未实现自动删除最差样本（给出提示，由用户手动删除）；未实现焦距/畸变先验约束。
 - UI 未在真实 USB 相机 + Windows/macOS 浏览器环境下回归，仅在 Linux + Chromium 无头浏览器对虚拟相机流程做了端到端检查。

@@ -53,7 +53,8 @@ def create_app(session: CalibrationSession | None = None,
     # ---- 设备与配置 ----
     @app.get("/api/devices")
     async def devices():
-        return {"devices": sess.list_devices()}
+        device_list = sess.list_devices()
+        return {"devices": device_list, "diagnostics": sess.device_diagnostics()}
 
     @app.get("/api/config")
     async def get_config():

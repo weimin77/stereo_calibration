@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import glob
+import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -17,6 +20,10 @@ import numpy as np
 from .synthetic import BoardSpec, VirtualStereoRig
 
 VIRTUAL_PREFIX = "virtual:"
+VIRTUAL_DEVICES = [
+    {"id": "virtual:left", "label": "虚拟左相机（演示/测试）", "kind": "virtual"},
+    {"id": "virtual:right", "label": "虚拟右相机（演示/测试）", "kind": "virtual"},
+]
 
 
 @dataclass
@@ -36,43 +43,166 @@ def _capture_backend() -> int:
     return cv2.CAP_ANY
 
 
+def _is_wsl(env: dict | None = None, proc_version_path: str | Path = "/proc/version") -> bool:
+    """判断当前 Linux 是否运行在 WSL 中（WSL 默认无法访问 Windows 主机的 USB 相机）。"""
+    env = os.environ if env is None else env
+    if env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP"):
+        return True
+    try:
+        content = Path(proc_version_path).read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+    return "microsoft" in content or "wsl" in content
+
+
+def _run_powershell(script: str, timeout: float = 4.0) -> str | None:
+    """调用本机 PowerShell（Windows 原生或 WSL 互操作），失败时返回 None。"""
+    exe = shutil.which("powershell.exe") or shutil.which("powershell")
+    if exe is None:
+        fallback = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        if Path(fallback).is_file():
+            exe = fallback
+    if exe is None:
+        return None
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=timeout, **kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+_WIN_NAMES_CACHE: tuple[float, list[str] | None] | None = None
+WIN_NAMES_TTL_S = 60.0
+
+
+def _windows_camera_names(max_age_s: float = WIN_NAMES_TTL_S) -> list[str] | None:
+    """通过 PnP 设备枚举读取 Windows 相机名称列表，失败返回 None（带缓存避免反复启动 PowerShell）。"""
+    global _WIN_NAMES_CACHE
+    now = time.monotonic()
+    if _WIN_NAMES_CACHE is not None and now - _WIN_NAMES_CACHE[0] < max_age_s:
+        cached = _WIN_NAMES_CACHE[1]
+        return list(cached) if cached is not None else None
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-PnpDevice -Class Camera,Image -Status OK "
+        "| Where-Object { $_.FriendlyName } | Select-Object -ExpandProperty FriendlyName"
+    )
+    out = _run_powershell(script)
+    if out is None:
+        _WIN_NAMES_CACHE = (time.monotonic(), None)
+        return None
+    names = [line.strip() for line in out.splitlines() if line.strip()]
+    _WIN_NAMES_CACHE = (time.monotonic(), names)
+    return list(names)
+
+
+def _linux_video_devices(dev_pattern: str = "/dev/video*",
+                         sys_root: str | Path = "/sys/class/video4linux") -> list[dict]:
+    """枚举 /dev/video* 中的视频采集节点，跳过 V4L2 metadata 节点。"""
+    sys_root = Path(sys_root)
+    devices: list[dict] = []
+    paths = sorted(
+        glob.glob(dev_pattern),
+        key=lambda p: int(m.group(1)) if (m := re.search(r"(\d+)$", p)) else 0,
+    )
+    for path in paths:
+        m = re.search(r"(\d+)$", path)
+        if not m:
+            continue
+        num = int(m.group(1))
+        sys_dir = sys_root / f"video{num}"
+        index_file = sys_dir / "index"
+        try:
+            if index_file.exists() and index_file.read_text().strip() != "0":
+                continue  # 跳过 V4L2 的 metadata 节点
+        except OSError:
+            pass
+        name = f"Video {num}"
+        try:
+            name = (sys_dir / "name").read_text().strip() or name
+        except OSError:
+            pass
+        devices.append({
+            "id": str(num),
+            "label": f"{name} (/dev/video{num})",
+            "kind": "usb",
+        })
+    return devices
+
+
+def _indexed_devices(names: list[str] | None, fallback_count: int = 4) -> list[dict]:
+    if names:
+        return [
+            {"id": str(i), "label": f"{name} (Camera {i})", "kind": "usb"}
+            for i, name in enumerate(names)
+        ]
+    return [
+        {"id": str(i), "label": f"Camera {i}", "kind": "usb"}
+        for i in range(fallback_count)
+    ]
+
+
+def enumerate_devices() -> tuple[list[dict], dict]:
+    """枚举相机设备并给出环境诊断信息，返回 (设备列表, 诊断字典)。"""
+    devices: list[dict] = []
+    diag: dict = {
+        "platform": sys.platform,
+        "is_wsl": False,
+        "camera_count": 0,
+        "host_cameras": None,
+        "hint": None,
+    }
+    if sys.platform.startswith("linux"):
+        is_wsl = _is_wsl()
+        diag["is_wsl"] = is_wsl
+        devices = _linux_video_devices()
+        if not devices:
+            if is_wsl:
+                host = _windows_camera_names()
+                diag["host_cameras"] = host
+                if host:
+                    diag["hint"] = (
+                        f"当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机"
+                        f"（Windows 检测到 {len(host)} 个：{'、'.join(host)}）。"
+                        "请在 Windows 上直接运行本程序（pip install -r requirements.txt 后执行 "
+                        "python run.py），再用浏览器打开 http://localhost:8000。"
+                    )
+                else:
+                    diag["hint"] = (
+                        "当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机。"
+                        "请在 Windows 上直接运行本程序（python run.py），再用浏览器打开 http://localhost:8000。"
+                    )
+            else:
+                diag["hint"] = (
+                    "未发现 /dev/video* 设备。请确认相机已连接、内核已加载 uvcvideo 模块，"
+                    "且当前用户属于 video 组（可用 v4l2-ctl --list-devices 或 ls /dev/video* 检查）。"
+                )
+    elif sys.platform == "win32":
+        names = _windows_camera_names()
+        devices = _indexed_devices(names, fallback_count=4)
+        if not names:
+            diag["hint"] = "未能读取 Windows 相机名称列表，已列出索引 0~3，请选择能正常预览的索引。"
+    else:
+        names = None
+        devices = _indexed_devices(names, fallback_count=4)
+        if sys.platform == "darwin":
+            diag["hint"] = "macOS 需在“系统设置 → 隐私与安全性 → 相机”中授权终端或 Python 访问相机。"
+    diag["camera_count"] = len(devices)
+    devices.extend(dict(d) for d in VIRTUAL_DEVICES)
+    return devices, diag
+
+
 def list_devices() -> list[dict]:
     """枚举可用相机设备。虚拟相机始终列出，便于无硬件时演示和测试。"""
-    devices: list[dict] = []
-    if sys.platform.startswith("linux"):
-        paths = sorted(
-            glob.glob("/dev/video*"),
-            key=lambda p: int(m.group(1)) if (m := re.search(r"(\d+)$", p)) else 0,
-        )
-        for path in paths:
-            m = re.search(r"(\d+)$", path)
-            if not m:
-                continue
-            num = int(m.group(1))
-            sys_dir = Path(f"/sys/class/video4linux/video{num}")
-            index_file = sys_dir / "index"
-            try:
-                if index_file.exists() and index_file.read_text().strip() != "0":
-                    continue  # 跳过 V4L2 的 metadata 节点
-            except OSError:
-                pass
-            name = f"Video {num}"
-            try:
-                name = (sys_dir / "name").read_text().strip() or name
-            except OSError:
-                pass
-            devices.append({
-                "id": str(num),
-                "label": f"{name} (/dev/video{num})",
-                "kind": "usb",
-            })
-    else:
-        for i in range(6):
-            devices.append({"id": str(i), "label": f"Camera {i}", "kind": "usb"})
-
-    devices.append({"id": "virtual:left", "label": "虚拟左相机（演示/测试）", "kind": "virtual"})
-    devices.append({"id": "virtual:right", "label": "虚拟右相机（演示/测试）", "kind": "virtual"})
-    return devices
+    return enumerate_devices()[0]
 
 
 class CameraStream:

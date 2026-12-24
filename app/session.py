@@ -28,7 +28,7 @@ from .camera import (
     VirtualCameraStream,
     VirtualPairSource,
     VirtualRigHub,
-    list_devices,
+    enumerate_devices,
 )
 from .checkerboard import Detection, annotate_frame, detect_in_image
 from .config import CAMERA_FIELDS, AppConfig, ConfigStore, data_root, validate_update
@@ -116,6 +116,7 @@ class CalibrationSession:
             "job_id": 0,
         }
         self._rectify_cache: dict | None = None
+        self._device_diagnostics: dict = {}
 
         self._load_persisted_result()
 
@@ -208,7 +209,14 @@ class CalibrationSession:
     # 相机
     # ------------------------------------------------------------------
     def list_devices(self) -> list[dict]:
-        return list_devices()
+        devices, diag = enumerate_devices()
+        with self._lock:
+            self._device_diagnostics = diag
+        return devices
+
+    def device_diagnostics(self) -> dict:
+        with self._lock:
+            return dict(self._device_diagnostics)
 
     def _board_getter(self):
         cfg = self.config_store.get()

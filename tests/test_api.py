@@ -43,8 +43,11 @@ def test_index_and_static(client):
 
 
 def test_devices_and_config(client):
-    devices = client.get("/api/devices").json()["devices"]
+    data = client.get("/api/devices").json()
+    devices = data["devices"]
     assert any(d["id"] == "virtual:left" for d in devices)
+    assert isinstance(data["diagnostics"], dict)
+    assert {"platform", "is_wsl", "camera_count", "hint"} <= set(data["diagnostics"])
 
     cfg = client.get("/api/config").json()["config"]
     assert cfg["board_cols"] == 9 and cfg["width"] == 640

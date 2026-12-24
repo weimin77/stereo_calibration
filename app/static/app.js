@@ -7,6 +7,7 @@
   const state = {
     config: null,
     devices: [],
+    deviceDiagnostics: null,
     status: null,
     samples: { list: [], version: -1, count: 0 },
     calib: { data: null, loadedKey: null, fetching: false, starting: false },
@@ -133,11 +134,25 @@
     }
   }
 
+  function renderDeviceHint() {
+    const el = $("device-hint");
+    const hint = state.deviceDiagnostics && state.deviceDiagnostics.hint;
+    if (hint) {
+      el.textContent = hint;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
   async function loadDevices(showToast = false) {
     try {
       const data = await api("/api/devices");
       state.devices = data.devices || [];
+      state.deviceDiagnostics = data.diagnostics || null;
       renderDeviceSelects();
+      renderDeviceHint();
       if (showToast) toast(`已刷新设备列表（${state.devices.length} 项）`, "success");
     } catch (err) {
       toast(err.message, "error");
@@ -977,14 +992,13 @@
   async function init() {
     bindEvents();
     try {
-      const [cfgResp, devResp] = await Promise.all([api("/api/config"), api("/api/devices")]);
+      const cfgResp = await api("/api/config");
       state.config = cfgResp.config;
-      state.devices = devResp.devices || [];
       renderConfigForm(state.config);
-      renderDeviceSelects();
     } catch (err) {
       toast(err.message, "error", 6000);
     }
+    loadDevices();
     await refreshSamples();
     try {
       const calib = await api("/api/calibration");
