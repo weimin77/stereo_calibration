@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>双目相机标定工作台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="7" cy="12" r="3.2"></circle>
+        <circle cx="17" cy="12" r="3.2"></circle>
+        <path d="M10.2 12h3.6"></path>
+        <path d="M4 7.5 2.5 12 4 16.5M20 7.5 21.5 12 20 16.5"></path>
+      </svg>
+    </div>
+    <div>
+      <h1>双目相机标定工作台</h1>
+      <p>OpenCV 单目 / 双目标定 · 实时棋盘格检测 · 立体校正检查</p>
+    </div>
+  </div>
+  <div class="top-status">
+    <span class="chip" id="chip-left"><i class="dot"></i>左相机&nbsp;<b id="chip-left-text">未连接</b></span>
+    <span class="chip" id="chip-right"><i class="dot"></i>右相机&nbsp;<b id="chip-right-text">未连接</b></span>
+    <span class="chip neutral" id="chip-samples">样本&nbsp;<b>0</b>&nbsp;对</span>
+    <span class="chip neutral" id="chip-calib">标定&nbsp;<b id="chip-calib-text">未进行</b></span>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <section class="card">
+      <div class="card-head">
+        <h2>相机与棋盘格</h2>
+        <button class="btn tiny" id="btn-refresh-devices" title="重新枚举相机设备">刷新设备</button>
+      </div>
+      <div class="form-grid">
+        <label class="field">
+          <span>左相机设备</span>
+          <select id="cfg-left-device"></select>
+        </label>
+        <label class="field">
+          <span>右相机设备</span>
+          <select id="cfg-right-device"></select>
+        </label>
+        <label class="field">
+          <span>分辨率</span>
+          <select id="cfg-resolution">
+            <option value="640x480">640 × 480</option>
+            <option value="800x600">800 × 600</option>
+            <option value="1280x720">1280 × 720</option>
+            <option value="1920x1080">1920 × 1080</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>宽度 (px)</span>
+            <input type="number" id="cfg-width" min="160" max="4096" step="2" value="640">
+          </label>
+          <label class="field">
+            <span>高度 (px)</span>
+            <input type="number" id="cfg-height" min="120" max="4096" step="2" value="480">
+          </label>
+          <label class="field narrow">
+            <span>帧率</span>
+            <input type="number" id="cfg-fps" min="1" max="120" step="1" value="30">
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>内角点列数</span>
+            <input type="number" id="cfg-board-cols" min="3" max="20" step="1" value="9">
+          </label>
+          <label class="field">
+            <span>内角点行数</span>
+            <input type="number" id="cfg-board-rows" min="3" max="20" step="1" value="6">
+          </label>
+          <label class="field">
+            <span>方格边长 (mm)</span>
+            <input type="number" id="cfg-square" min="0.1" max="1000" step="0.1" value="25">
+          </label>
+        </div>
+        <p class="hint">内角点是棋盘格内部方格的交点，不是方格数量。例如 9×6 的棋盘格有 10×7 个方格、9×6 个内角点。方格边长必须与实际打印尺寸一致。</p>
+      </div>
+      <div class="btn-row">
+        <button class="btn primary grow" id="btn-connect">应用设置并连接</button>
+        <button class="btn danger hidden" id="btn-disconnect">断开</button>
+      </div>
+      <p class="hint">设备列表中的“虚拟相机”无需硬件即可演示完整流程；连接真实 USB 相机时若提示被占用，请关闭其他占用相机的程序。</p>
+    </section>
+
+    <section class="card">
+      <h2>采集设置</h2>
+      <div class="switch-row">
+        <div>
+          <div class="switch-title">自动采集</div>
+          <div class="hint-inline">左右同时检测到棋盘格且姿态变化后自动保存</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="auto-capture">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <label class="field">
+        <span>采集间隔 (ms)</span>
+        <input type="number" id="cfg-auto-interval" min="100" max="60000" step="100" value="1500">
+      </label>
+      <p class="hint">手动采集时会等待左右两侧获得时间差不超过设定阈值的画面；请保持棋盘格在采集瞬间静止。</p>
+    </section>
+
+    <section class="card">
+      <h2>标定选项</h2>
+      <label class="check-row">
+        <input type="checkbox" id="cfg-fix-intrinsics" checked>
+        <div>
+          <div>固定单目内参（推荐）</div>
+          <div class="hint-inline">先分别完成左右单目标定，再固定内参求双目外参（CALIB_FIX_INTRINSIC）</div>
+        </div>
+      </label>
+      <label class="check-row">
+        <input type="checkbox" id="cfg-use-k3">
+        <div>
+          <div>启用 k3 畸变项（5 参数模型）</div>
+          <div class="hint-inline">默认关闭，使用 k1、k2、p1、p2 四参数；广角或畸变较大镜头可尝试开启</div>
+        </div>
+      </label>
+    </section>
+  </aside>
+
+  <section class="content">
+    <section class="card">
+      <div class="card-head">
+        <h2>实时预览</h2>
+        <div class="pair-pill" id="pair-pill">等待连接</div>
+      </div>
+      <div class="preview-grid">
+        <div class="preview-panel">
+          <div class="preview-head">
+            <span class="side-tag left">L</span>
+            <span class="preview-title">左相机</span>
+            <span class="cam-name" id="left-cam-name"></span>
+            <span class="det-badge off" id="left-badge">未检测</span>
+          </div>
+          <div class="preview-view">
+            <img id="left-stream" alt="左相机实时画面">
+            <div class="preview-placeholder" id="left-placeholder">
+              <div class="placeholder-icon">◉</div>
+              <div class="spinner"></div>
+              <p id="left-placeholder-text">相机未连接</p>
+              <small id="left-placeholder-sub">在左侧选择设备并连接</small>
+            </div>
+          </div>
+          <div class="preview-stats">
+            <div><span>分辨率</span><b id="left-res">—</b></div>
+            <div><span>帧率</span><b id="left-fps">—</b></div>
+            <div><span>角点</span><b id="left-corners">—</b></div>
+            <div><span>检测耗时</span><b id="left-time">—</b></div>
+          </div>
+        </div>
+        <div class="preview-panel">
+          <div class="preview-head">
+            <span class="side-tag right">R</span>
+            <span class="preview-title">右相机</span>
+            <span class="cam-name" id="right-cam-name"></span>
+            <span class="det-badge off" id="right-badge">未检测</span>
+          </div>
+          <div class="preview-view">
+            <img id="right-stream" alt="右相机实时画面">
+            <div class="preview-placeholder" id="right-placeholder">
+              <div class="placeholder-icon">◉</div>
+              <div class="spinner"></div>
+              <p id="right-placeholder-text">相机未连接</p>
+              <small id="right-placeholder-sub">在左侧选择设备并连接</small>
+            </div>
+          </div>
+          <div class="preview-stats">
+            <div><span>分辨率</span><b id="right-res">—</b></div>
+            <div><span>帧率</span><b id="right-fps">—</b></div>
+            <div><span>角点</span><b id="right-corners">—</b></div>
+            <div><span>检测耗时</span><b id="right-time">—</b></div>
+          </div>
+        </div>
+      </div>
+      <div class="capture-bar">
+        <button class="btn primary big" id="btn-capture" disabled>采集图像</button>
+        <div class="capture-info">
+          <div class="pair-detail"><i class="dot" id="pair-dot"></i><span id="pair-text">请先连接左右相机</span></div>
+          <div class="capture-sub" id="capture-sub">需左右画面同时检测到完整棋盘格后方可采集</div>
+        </div>
+        <div class="capture-meta" id="capture-meta"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>样本库 <span class="count" id="samples-count">0 对</span></h2>
+        <button class="btn ghost danger-text" id="btn-clear-samples">清空样本</button>
+      </div>
+      <div class="gallery" id="gallery"></div>
+      <div class="empty" id="gallery-empty">还没有样本。连接相机后，手持棋盘格在左右画面中呈现不同位置、距离和倾角，点击“采集图像”或开启自动采集。</div>
+    </section>
+
+    <section class="card" id="calib-card">
+      <div class="card-head">
+        <div>
+          <h2>标定结果</h2>
+          <p class="sub" id="calib-sub">单目与双目重投影误差、基线长度、立体校正与参数导出</p>
+        </div>
+        <button class="btn primary" id="btn-calibrate">开始标定</button>
+      </div>
+      <div id="calib-progress" class="calib-progress hidden">
+        <div class="progress-top"><span id="calib-progress-stage">正在标定…</span><span id="calib-progress-count"></span></div>
+        <div class="progress-track"><div class="progress-fill" id="calib-progress-fill"></div></div>
+      </div>
+      <div id="calib-error" class="alert error hidden"></div>
+      <div id="calib-stale" class="alert warn hidden">样本或棋盘格配置在标定后发生了变更，当前结果已过期，建议重新标定。</div>
+      <div id="calib-empty" class="empty">采集至少 3 对（建议 10~15 对）不同姿态的样本后，点击右上角“开始标定”。</div>
+      <div id="calib-result" class="hidden">
+        <div class="summary-grid">
+          <div class="metric" id="metric-rms-left"><span>左目重投影 RMS</span><b id="val-rms-left">—</b><small>px</small></div>
+          <div class="metric" id="metric-rms-right"><span>右目重投影 RMS</span><b id="val-rms-right">—</b><small>px</small></div>
+          <div class="metric" id="metric-rms-stereo"><span>双目重投影 RMS</span><b id="val-rms-stereo">—</b><small>px</small></div>
+          <div class="metric" id="metric-baseline"><span>基线长度</span><b id="val-baseline">—</b><small>mm</small></div>
+          <div class="metric"><span>有效样本</span><b id="val-samples">—</b><small id="val-samples-total"></small></div>
+          <div class="metric" id="metric-epipolar"><span>校正后极线误差</span><b id="val-epipolar">—</b><small>px · 平均值</small></div>
+        </div>
+        <div id="calib-warnings" class="warn-list"></div>
+        <details class="fold" id="calib-skipped-wrap">
+          <summary>未参与标定的样本（<span id="skipped-count">0</span>）</summary>
+          <ul id="calib-skipped" class="skipped-list"></ul>
+        </details>
+        <div class="result-block">
+          <h3>逐对重投影误差</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>样本</th><th>左目 (px)</th><th>右目 (px)</th><th>双目 (px)</th><th>角点对齐</th><th>状态</th></tr>
+              </thead>
+              <tbody id="per-view-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="result-block">
+          <h3>立体校正预览与极线检查</h3>
+          <div class="rectify-controls">
+            <label class="inline-field">样本 <select id="rectify-sample"></select></label>
+            <label class="inline-field range-label">alpha
+              <input type="range" id="rectify-alpha" min="0" max="1" step="0.05" value="0">
+              <output id="rectify-alpha-val">0.00</output>
+            </label>
+            <span class="muted" id="rectify-status"></span>
+          </div>
+          <div class="rectify-grid">
+            <div class="rectify-panel">
+              <img id="rectify-left" alt="左图立体校正预览">
+              <span class="tag">左图 · 校正后</span>
+            </div>
+            <div class="rectify-panel">
+              <img id="rectify-right" alt="右图立体校正预览">
+              <span class="tag">右图 · 校正后</span>
+            </div>
+          </div>
+          <div class="rectify-metrics" id="rectify-metrics"></div>
+        </div>
+        <div class="result-block">
+          <h3>标定参数</h3>
+          <details class="fold">
+            <summary>展开查看内参、畸变系数、外参与校正矩阵</summary>
+            <div id="params-grid" class="params-grid"></div>
+          </details>
+        </div>
+        <div class="result-actions">
+          <button class="btn" id="btn-export-json">导出 JSON</button>
+          <button class="btn" id="btn-export-yaml">导出 OpenCV YAML</button>
+          <span class="muted" id="calib-meta"></span>
+        </div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<div id="lightbox" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" id="lightbox-backdrop"></div>
+  <div class="modal-body">
+    <div class="modal-head">
+      <span id="lightbox-title">样本预览</span>
+      <button class="btn tiny" id="lightbox-close">关闭</button>
+    </div>
+    <div class="modal-grid">
+      <figure><img id="lightbox-left" alt="左图"><figcaption>左相机</figcaption></figure>
+      <figure><img id="lightbox-right" alt="右图"><figcaption>右相机</figcaption></figure>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
