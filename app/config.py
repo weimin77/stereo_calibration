@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -22,14 +23,25 @@ def _default_data_dir() -> Path:
     if not getattr(sys, "frozen", False):
         return BASE_DIR / "data"
     exe_dir = Path(sys.executable).resolve().parent / "data"
+    probe_name: str | None = None
     try:
         exe_dir.mkdir(parents=True, exist_ok=True)
-        probe = exe_dir / ".write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        return exe_dir
+        # 独占创建随机命名的临时文件探测写权限，不会覆盖数据目录中已有的文件
+        fd, probe_name = tempfile.mkstemp(prefix=".write_probe_", dir=exe_dir)
+        os.close(fd)
     except OSError:
-        pass
+        if probe_name is not None:
+            try:
+                Path(probe_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        probe_name = None
+    if probe_name is not None:
+        try:
+            Path(probe_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return exe_dir
     local = os.environ.get("LOCALAPPDATA")
     if local:
         return Path(local) / "StereoCalibration" / "data"

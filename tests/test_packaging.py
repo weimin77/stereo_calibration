@@ -32,19 +32,40 @@ def test_default_data_dir_frozen_uses_exe_sibling_data(tmp_path, monkeypatch):
     assert data_dir.is_dir()
 
 
-def test_default_data_dir_frozen_falls_back_when_readonly(tmp_path, monkeypatch):
+def test_default_data_dir_frozen_falls_back_when_unwritable(tmp_path, monkeypatch):
     exe = tmp_path / "readonly" / "StereoCalibration.exe"
     exe.parent.mkdir(parents=True)
     exe.write_bytes(b"")
-    exe.parent.chmod(0o500)
-    try:
-        monkeypatch.setattr(sys, "frozen", True, raising=False)
-        monkeypatch.setattr(sys, "executable", str(exe))
-        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
-        data_dir = config_mod._default_data_dir()
-        assert data_dir == tmp_path / "local" / "StereoCalibration" / "data"
-    finally:
-        exe.parent.chmod(0o700)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    # 模拟 exe 同级目录无法创建探测文件（Windows 下 chmod 无法禁止目录写入，直接注入 PermissionError）
+    def deny_mkstemp(*args, **kwargs):
+        raise PermissionError("read-only directory")
+
+    monkeypatch.setattr(config_mod.tempfile, "mkstemp", deny_mkstemp)
+    data_dir = config_mod._default_data_dir()
+    assert data_dir == tmp_path / "local" / "StereoCalibration" / "data"
+
+
+def test_default_data_dir_probe_does_not_touch_existing_files(tmp_path, monkeypatch):
+    exe = tmp_path / "StereoCalibration" / "StereoCalibration.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    data_dir = exe.parent / "data"
+    data_dir.mkdir()
+    existing = data_dir / ".write_test"
+    existing.write_text("keep me", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    resolved = config_mod._default_data_dir()
+    assert resolved == data_dir
+    # 已有同名文件不被覆盖或删除，探测用的随机临时文件也已清理
+    assert existing.read_text(encoding="utf-8") == "keep me"
+    assert [p.name for p in data_dir.iterdir()] == [".write_test"]
 
 
 def test_default_data_dir_source_layout(monkeypatch):
@@ -67,3 +88,35 @@ def test_free_port_returns_available_port():
         # 返回的端口可实际绑定
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
             s2.bind(("127.0.0.1", free))
+
+
+def test_free_port_ipv6():
+    import socket
+
+    pytest = __import__("pytest")
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 unavailable")
+    from run import _free_port, _socket_family
+
+    assert _socket_family("::1") == socket.AF_INET6
+    assert _socket_family("127.0.0.1") == socket.AF_INET
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            busy = s.getsockname()[1]
+            free = _free_port("::1", busy)
+            assert free != busy
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s2:
+                s2.bind(("::1", free))
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+
+
+def test_format_url_host():
+    from run import _format_url_host
+
+    assert _format_url_host("127.0.0.1") == "127.0.0.1"
+    assert _format_url_host("0.0.0.0") == "127.0.0.1"
+    assert _format_url_host("::") == "[::1]"
+    assert _format_url_host("::1") == "[::1]"
+    assert _format_url_host("fe80::1") == "[fe80::1]"

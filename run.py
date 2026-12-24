@@ -17,22 +17,48 @@ import time
 import webbrowser
 
 
+def _socket_family(host: str) -> int:
+    """根据监听地址选择套接字地址族（IPv6 字面量使用 AF_INET6）。"""
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
 def _free_port(host: str, preferred: int, span: int = 10) -> int:
     """从 preferred 开始依次尝试少量连续端口，均被占用时退回系统分配的空闲端口。"""
+    family = _socket_family(host)
     for port in range(preferred, preferred + span):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind((host, port))
                 return port
             except OSError:
                 continue
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return sock.getsockname()[1]
 
 
+def _format_url_host(host: str) -> str:
+    """把监听地址转换为浏览器可访问的主机部分，IPv6 地址加方括号。"""
+    if host in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if host in ("::", "0:0:0:0:0:0:0:0"):
+        return "[::1]"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _probe_host(host: str) -> str:
+    """本机探测服务是否就绪时使用的主机名（通配监听地址转为本机回环地址）。"""
+    if host in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if host in ("::", "0:0:0:0:0:0:0:0"):
+        return "::1"
+    return host.strip("[]")
+
+
 def _open_browser_when_ready(url: str, host: str, port: int, timeout: float = 30.0) -> None:
-    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    probe_host = _probe_host(host)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -76,8 +102,7 @@ def main() -> None:
         port = 8000
         if frozen:
             port = _free_port(args.host, port)
-    url_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-    url = f"http://{url_host}:{port}"
+    url = f"http://{_format_url_host(args.host)}:{port}"
 
     import uvicorn
 
