@@ -214,6 +214,13 @@ class CalibrationSession:
             self._device_diagnostics = diag
         return devices
 
+    def get_devices(self, refresh: bool = False) -> dict:
+        """单次枚举同时返回设备列表与诊断信息，避免并发请求下两者来自不同次枚举。"""
+        devices, diag = enumerate_devices(refresh=refresh)
+        with self._lock:
+            self._device_diagnostics = diag
+        return {"devices": devices, "diagnostics": dict(diag)}
+
     def device_diagnostics(self) -> dict:
         with self._lock:
             return dict(self._device_diagnostics)

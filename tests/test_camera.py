@@ -82,6 +82,13 @@ def test_enumerate_devices_always_contains_virtual_and_diagnostics():
         assert diag["camera_count"] is None or diag["camera_count"] >= 0
 
 
+def test_filter_camera_names_drops_scanners():
+    from app.camera import _filter_camera_names
+
+    lines = ["icspring camera", "  ", "EPSON Scanner", "平板扫描仪", "USB Camera"]
+    assert _filter_camera_names(lines) == ["icspring camera", "USB Camera"]
+
+
 def test_windows_names_cache_bypass(monkeypatch):
     import app.camera as cam
 
@@ -95,6 +102,9 @@ def test_windows_names_cache_bypass(monkeypatch):
     monkeypatch.setattr(cam, "_WIN_NAMES_CACHE", None)
     assert cam._windows_camera_names() == ["icspring camera", "icspring camera"]
     assert len(calls) == 1
+    # 只枚举 Camera 类，不包含 Image 类（避免扫描仪等非视频设备混入）
+    assert "-Class Camera " in calls[0]
+    assert "Camera,Image" not in calls[0]
     # 默认走缓存
     cam._windows_camera_names()
     assert len(calls) == 1

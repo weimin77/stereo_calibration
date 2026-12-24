@@ -84,10 +84,28 @@ WIN_NAMES_TTL_S = 60.0
 WINDOWS_FALLBACK_INDICES = 6
 
 
+_NON_CAMERA_KEYWORDS = ("scanner", "扫描仪", "扫描")
+
+
+def _filter_camera_names(lines: list[str]) -> list[str]:
+    """过滤掉扫描仪等非视频采集设备，只保留相机类设备名称。"""
+    out: list[str] = []
+    for line in lines:
+        name = line.strip()
+        if not name:
+            continue
+        low = name.lower()
+        if any(k in low for k in _NON_CAMERA_KEYWORDS):
+            continue
+        out.append(name)
+    return out
+
+
 def _windows_camera_names(use_cache: bool = True, max_age_s: float = WIN_NAMES_TTL_S) -> list[str] | None:
     """通过 PnP 设备枚举读取 Windows 相机名称列表，失败返回 None。
 
-    结果仅用于诊断展示，不会与 DirectShow 采集索引强行对应。
+    仅枚举 Camera 类设备并过滤扫描仪等非视频采集设备；结果仅用于诊断展示，
+    不会与 DirectShow 采集索引强行对应。
     手动刷新设备时传入 use_cache=False 绕过缓存，重新启动 PowerShell 枚举。
     """
     global _WIN_NAMES_CACHE
@@ -97,14 +115,14 @@ def _windows_camera_names(use_cache: bool = True, max_age_s: float = WIN_NAMES_T
         return list(cached) if cached is not None else None
     script = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-        "Get-PnpDevice -Class Camera,Image -Status OK "
+        "Get-PnpDevice -Class Camera -Status OK "
         "| Where-Object { $_.FriendlyName } | Select-Object -ExpandProperty FriendlyName"
     )
     out = _run_powershell(script)
     if out is None:
         _WIN_NAMES_CACHE = (time.monotonic(), None)
         return None
-    names = [line.strip() for line in out.splitlines() if line.strip()]
+    names = _filter_camera_names([line for line in out.splitlines()])
     _WIN_NAMES_CACHE = (time.monotonic(), names)
     return list(names)
 

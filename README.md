@@ -64,7 +64,7 @@ python run.py --port 8000 --demo
 
 后端必须运行在**能直接访问相机的那台系统**上：
 
-- **Windows**：直接运行 `python run.py`，设备列表通过 PnP 枚举显示相机真实名称（如 `icspring camera (Camera 0)`），采集使用 DirectShow 后端。
+- **Windows**：直接运行 `python run.py`，采集使用 DirectShow 后端。设备下拉列表固定列出 `Camera 0`~`Camera 5` 六个候选索引（DirectShow 按索引打开，OpenCV 不提供设备名枚举）；通过 PnP 读取到的相机真实名称（如 `icspring camera`）仅显示在设备区域提示和 `diagnostics.pnp_cameras` 中，顺序与索引不保证一致。请分别选择左右设备并**以实时预览画面为准**确认哪一个索引对应左/右相机，不要因为没有显示出相机名称就认为设备未被识别。
 - **WSL2（本方法验环境）**：WSL 内没有 `/dev/video*` 与 USB 总线，无法访问 Windows 主机上的 USB 相机。后端运行在 WSL 时浏览器页面会给出黄色提示并列出 Windows 检测到的相机；此时请在 Windows 侧安装依赖并运行 `python run.py`，再访问 `http://localhost:8000`。
 - **Linux 原生**：相机需出现在 `/dev/video*` 中（`lsusb`、`v4l2-ctl --list-devices` 可检查），当前用户需属于 `video` 组，内核需加载 `uvcvideo`。
 

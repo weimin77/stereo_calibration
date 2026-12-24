@@ -75,6 +75,32 @@ def test_devices_and_config(client):
     assert "偶数" in res.json()["detail"]
 
 
+def test_devices_list_and_diagnostics_same_enumeration(client, monkeypatch):
+    import app.session as session_mod
+
+    calls = {"n": 0}
+
+    def fake_enum(refresh=False):
+        calls["n"] += 1
+        count = 2 if calls["n"] % 2 else 5
+        devices = [{"id": str(i), "label": f"Camera {i}", "kind": "usb"} for i in range(count)]
+        devices += [{"id": "virtual:left", "label": "虚拟左相机", "kind": "virtual"}]
+        diag = {
+            "platform": "win32", "is_wsl": False, "camera_count": count,
+            "candidate_count": count, "pnp_cameras": ["x"] * count,
+            "host_cameras": None, "hint": None, "marker": calls["n"],
+        }
+        return devices, diag
+
+    monkeypatch.setattr(session_mod, "enumerate_devices", fake_enum)
+    for _ in range(6):
+        res = client.get("/api/devices?refresh=1").json()
+        usb = [d for d in res["devices"] if d["kind"] == "usb"]
+        # 返回的设备列表与诊断信息必须来自同一次枚举
+        assert res["diagnostics"]["candidate_count"] == len(usb)
+        assert res["diagnostics"]["camera_count"] == len(usb)
+
+
 def test_status_idle(client):
     st = client.get("/api/status").json()
     assert st["both_connected"] is False

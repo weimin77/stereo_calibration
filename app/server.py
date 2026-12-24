@@ -53,9 +53,9 @@ def create_app(session: CalibrationSession | None = None,
     # ---- 设备与配置 ----
     @app.get("/api/devices")
     def devices(refresh: bool = Query(default=False)):
-        # 同步路由：FastAPI 在线程池中执行，避免 PowerShell 枚举/阻塞调用卡住事件循环
-        device_list = sess.list_devices(refresh=refresh)
-        return {"devices": device_list, "diagnostics": sess.device_diagnostics()}
+        # 同步路由：FastAPI 在线程池中执行，避免 PowerShell 枚举/阻塞调用卡住事件循环；
+        # 设备列表与诊断信息来自同一次枚举
+        return sess.get_devices(refresh=refresh)
 
     @app.get("/api/config")
     async def get_config():
