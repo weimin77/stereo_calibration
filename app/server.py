@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,7 +14,20 @@ from fastapi.staticfiles import StaticFiles
 from .calibration import CalibrationError
 from .session import CalibrationSession, SessionError
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+def _resolve_static_dir() -> Path:
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "app" / "static")
+    candidates.append(Path(__file__).resolve().parent / "static")
+    for cand in candidates:
+        if (cand / "index.html").is_file():
+            return cand
+    return candidates[-1]
+
+
+STATIC_DIR = _resolve_static_dir()
 
 
 def create_app(session: CalibrationSession | None = None,

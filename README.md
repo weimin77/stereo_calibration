@@ -51,6 +51,19 @@ python run.py --port 8000 --demo
 
 数据（配置、样本图像、标定结果）默认保存在项目下 `data/`，可用 `--data-dir <目录>` 或环境变量 `STEREO_CALIB_DATA` 指定。
 
+## 打包为 Windows 免安装程序
+
+仓库提供 PyInstaller 配置 [stereo_calibration.spec](./stereo_calibration.spec)，已构建好的成品为 `release/StereoCalibration-Windows-x64.zip`（约 80 MB），解压后双击 `StereoCalibration.exe` 即可运行：程序自带 Python 运行时与全部依赖，默认监听 `127.0.0.1:8000`（被占用时自动换用 8001~8009 中的空闲端口），自动打开浏览器；数据保存在 exe 同级 `data` 目录（不可写时退回 `%LOCALAPPDATA%\StereoCalibration\data`）。关闭黑色命令行窗口即停止服务。包内附 `使用说明.txt`。
+
+在 Windows 上重新打包（需本机已安装 Python 3.10+）：
+
+```powershell
+# 仓库根目录执行，或直接双击 build_windows.bat
+powershell -ExecutionPolicy Bypass -File build_windows.ps1
+```
+
+脚本会创建 `.venv-build`、安装 `requirements-build.txt`、运行 PyInstaller，并调用 `packaging/post_build.py` 复制使用说明、生成 `dist/StereoCalibration-Windows-x64.zip`。打包版新增参数：`--no-browser`、`--open-browser`、`--list-devices`、`--demo`。
+
 ## 使用步骤
 
 1. 在左侧选择左/右相机设备、分辨率与棋盘格参数（**内角点**行列数，不是方格数；例如 10×7 方格对应 9×6 内角点），方格边长必须与实际打印尺寸一致。

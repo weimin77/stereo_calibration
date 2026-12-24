@@ -4,12 +4,39 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DATA_DIR = BASE_DIR / "data"
+
+
+def _default_data_dir() -> Path:
+    """未指定数据目录时的默认位置。
+
+    打成可执行文件后（PyInstaller）优先使用 exe 同级 data 目录（便于随程序拷贝/查看）；
+    若该目录不可写（如安装在只读目录），退回 %LOCALAPPDATA%\\StereoCalibration\\data。
+    源码运行时使用项目根目录 data/。
+    """
+    if not getattr(sys, "frozen", False):
+        return BASE_DIR / "data"
+    exe_dir = Path(sys.executable).resolve().parent / "data"
+    try:
+        exe_dir.mkdir(parents=True, exist_ok=True)
+        probe = exe_dir / ".write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return exe_dir
+    except OSError:
+        pass
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "StereoCalibration" / "data"
+    return exe_dir
+
+
+DEFAULT_DATA_DIR = _default_data_dir()
 
 
 def data_root() -> Path:
