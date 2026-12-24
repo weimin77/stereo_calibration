@@ -47,7 +47,10 @@ def test_devices_and_config(client):
     devices = data["devices"]
     assert any(d["id"] == "virtual:left" for d in devices)
     assert isinstance(data["diagnostics"], dict)
-    assert {"platform", "is_wsl", "camera_count", "hint"} <= set(data["diagnostics"])
+    assert {"platform", "is_wsl", "camera_count", "candidate_count", "pnp_cameras",
+            "host_cameras", "hint"} <= set(data["diagnostics"])
+    # refresh 查询参数可用于手动刷新
+    assert client.get("/api/devices?refresh=1").status_code == 200
 
     cfg = client.get("/api/config").json()["config"]
     assert cfg["board_cols"] == 9 and cfg["width"] == 640

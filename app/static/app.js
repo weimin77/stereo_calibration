@@ -148,7 +148,8 @@
 
   async function loadDevices(showToast = false) {
     try {
-      const data = await api("/api/devices");
+      const query = showToast ? "?refresh=1" : "";
+      const data = await api(`/api/devices${query}`);
       state.devices = data.devices || [];
       state.deviceDiagnostics = data.diagnostics || null;
       renderDeviceSelects();

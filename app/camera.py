@@ -81,13 +81,18 @@ def _run_powershell(script: str, timeout: float = 4.0) -> str | None:
 
 _WIN_NAMES_CACHE: tuple[float, list[str] | None] | None = None
 WIN_NAMES_TTL_S = 60.0
+WINDOWS_FALLBACK_INDICES = 6
 
 
-def _windows_camera_names(max_age_s: float = WIN_NAMES_TTL_S) -> list[str] | None:
-    """通过 PnP 设备枚举读取 Windows 相机名称列表，失败返回 None（带缓存避免反复启动 PowerShell）。"""
+def _windows_camera_names(use_cache: bool = True, max_age_s: float = WIN_NAMES_TTL_S) -> list[str] | None:
+    """通过 PnP 设备枚举读取 Windows 相机名称列表，失败返回 None。
+
+    结果仅用于诊断展示，不会与 DirectShow 采集索引强行对应。
+    手动刷新设备时传入 use_cache=False 绕过缓存，重新启动 PowerShell 枚举。
+    """
     global _WIN_NAMES_CACHE
     now = time.monotonic()
-    if _WIN_NAMES_CACHE is not None and now - _WIN_NAMES_CACHE[0] < max_age_s:
+    if use_cache and _WIN_NAMES_CACHE is not None and now - _WIN_NAMES_CACHE[0] < max_age_s:
         cached = _WIN_NAMES_CACHE[1]
         return list(cached) if cached is not None else None
     script = (
@@ -138,25 +143,35 @@ def _linux_video_devices(dev_pattern: str = "/dev/video*",
     return devices
 
 
-def _indexed_devices(names: list[str] | None, fallback_count: int = 4) -> list[dict]:
-    if names:
-        return [
-            {"id": str(i), "label": f"{name} (Camera {i})", "kind": "usb"}
-            for i, name in enumerate(names)
-        ]
+def _indexed_devices(fallback_count: int = WINDOWS_FALLBACK_INDICES) -> list[dict]:
+    """按采集索引列出候选设备（DirectShow / AVFoundation 等后端按索引打开）。
+
+    PnP 名称的顺序与数量不等同于 DirectShow 的采集索引顺序，因此这里只使用通用索引名称，
+    PnP 名称仅放在诊断信息中供参考。
+    """
     return [
         {"id": str(i), "label": f"Camera {i}", "kind": "usb"}
         for i in range(fallback_count)
     ]
 
 
-def enumerate_devices() -> tuple[list[dict], dict]:
-    """枚举相机设备并给出环境诊断信息，返回 (设备列表, 诊断字典)。"""
+def enumerate_devices(refresh: bool = False) -> tuple[list[dict], dict]:
+    """枚举相机设备并给出环境诊断信息，返回 (设备列表, 诊断字典)。
+
+    refresh=True 时强制重新枚举（跳过 Windows PnP 名称缓存）。
+    diagnostics 字段：
+      camera_count    实际检测到的可用相机数量；None 表示当前环境无法判定（枚举失败/索引型后端）
+      candidate_count 设备列表中列出的 USB 候选索引数量
+      pnp_cameras     Windows PnP 检测到的相机名称（仅诊断，与采集索引不保证对应）
+      host_cameras    WSL 下 Windows 主机检测到的相机名称
+    """
     devices: list[dict] = []
     diag: dict = {
         "platform": sys.platform,
         "is_wsl": False,
-        "camera_count": 0,
+        "camera_count": None,
+        "candidate_count": 0,
+        "pnp_cameras": None,
         "host_cameras": None,
         "hint": None,
     }
@@ -164,9 +179,10 @@ def enumerate_devices() -> tuple[list[dict], dict]:
         is_wsl = _is_wsl()
         diag["is_wsl"] = is_wsl
         devices = _linux_video_devices()
+        diag["camera_count"] = len(devices)
         if not devices:
             if is_wsl:
-                host = _windows_camera_names()
+                host = _windows_camera_names(use_cache=not refresh)
                 diag["host_cameras"] = host
                 if host:
                     diag["hint"] = (
@@ -186,23 +202,33 @@ def enumerate_devices() -> tuple[list[dict], dict]:
                     "且当前用户属于 video 组（可用 v4l2-ctl --list-devices 或 ls /dev/video* 检查）。"
                 )
     elif sys.platform == "win32":
-        names = _windows_camera_names()
-        devices = _indexed_devices(names, fallback_count=4)
-        if not names:
-            diag["hint"] = "未能读取 Windows 相机名称列表，已列出索引 0~3，请选择能正常预览的索引。"
+        # DirectShow 按索引打开，OpenCV 未提供设备名枚举；列出候选索引 0~5，
+        # PnP 名称只用于诊断展示（顺序与索引不保证一致）
+        devices = _indexed_devices()
+        pnp = _windows_camera_names(use_cache=not refresh)
+        diag["pnp_cameras"] = pnp
+        diag["camera_count"] = None if pnp is None else len(pnp)
+        if pnp is None:
+            diag["hint"] = "未能读取 Windows 相机名称列表，已列出候选索引 0~5，请逐个选择能正常预览的索引。"
+        elif len(pnp) == 0:
+            diag["hint"] = "Windows 未检测到已启用的相机，请检查相机连接与系统相机权限。"
+        else:
+            diag["hint"] = (
+                f"Windows 检测到 {len(pnp)} 个相机（{'、'.join(pnp)}）。"
+                "DirectShow 采集索引顺序可能与名称顺序不同，请分别选择左右设备并确认预览画面。"
+            )
     else:
-        names = None
-        devices = _indexed_devices(names, fallback_count=4)
+        devices = _indexed_devices()
         if sys.platform == "darwin":
             diag["hint"] = "macOS 需在“系统设置 → 隐私与安全性 → 相机”中授权终端或 Python 访问相机。"
-    diag["camera_count"] = len(devices)
+    diag["candidate_count"] = len(devices)
     devices.extend(dict(d) for d in VIRTUAL_DEVICES)
     return devices, diag
 
 
-def list_devices() -> list[dict]:
+def list_devices(refresh: bool = False) -> list[dict]:
     """枚举可用相机设备。虚拟相机始终列出，便于无硬件时演示和测试。"""
-    return enumerate_devices()[0]
+    return enumerate_devices(refresh=refresh)[0]
 
 
 class CameraStream:

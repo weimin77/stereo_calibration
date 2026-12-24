@@ -208,8 +208,8 @@ class CalibrationSession:
     # ------------------------------------------------------------------
     # 相机
     # ------------------------------------------------------------------
-    def list_devices(self) -> list[dict]:
-        devices, diag = enumerate_devices()
+    def list_devices(self, refresh: bool = False) -> list[dict]:
+        devices, diag = enumerate_devices(refresh=refresh)
         with self._lock:
             self._device_diagnostics = diag
         return devices

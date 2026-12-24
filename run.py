@@ -20,7 +20,7 @@ def main() -> None:
     if args.list_devices:
         from app.camera import enumerate_devices
 
-        devices, diag = enumerate_devices()
+        devices, diag = enumerate_devices(refresh=True)
         print(json.dumps({"devices": devices, "diagnostics": diag}, ensure_ascii=False, indent=2))
         return
 

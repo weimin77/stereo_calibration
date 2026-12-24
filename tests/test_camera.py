@@ -1,4 +1,6 @@
 
+import sys
+
 from app.camera import (
     VIRTUAL_DEVICES,
     _indexed_devices,
@@ -52,13 +54,12 @@ def test_linux_video_devices_empty(tmp_path):
     assert _linux_video_devices(str(tmp_path / "video*"), tmp_path) == []
 
 
-def test_indexed_devices_uses_pnp_names_or_fallback():
-    named = _indexed_devices(["icspring camera", "icspring camera"])
-    assert [d["id"] for d in named] == ["0", "1"]
-    assert named[0]["label"] == "icspring camera (Camera 0)"
-    fallback = _indexed_devices(None, fallback_count=3)
-    assert [d["id"] for d in fallback] == ["0", "1", "2"]
-    assert fallback[2]["label"] == "Camera 2"
+def test_indexed_devices_lists_plain_indices():
+    devices = _indexed_devices()
+    # 恢复 6 个候选索引，且不使用 PnP 名称（名称顺序与 DirectShow 索引不保证一致）
+    assert [d["id"] for d in devices] == ["0", "1", "2", "3", "4", "5"]
+    assert devices[0]["label"] == "Camera 0"
+    assert all(d["kind"] == "usb" for d in devices)
 
 
 def test_enumerate_devices_always_contains_virtual_and_diagnostics():
@@ -66,9 +67,68 @@ def test_enumerate_devices_always_contains_virtual_and_diagnostics():
     ids = [d["id"] for d in devices]
     assert [d["id"] for d in VIRTUAL_DEVICES if d["id"] in ids] == ["virtual:left", "virtual:right"]
     assert isinstance(diag, dict)
-    assert {"platform", "is_wsl", "camera_count", "host_cameras", "hint"} <= set(diag)
+    assert {"platform", "is_wsl", "camera_count", "candidate_count", "pnp_cameras",
+            "host_cameras", "hint"} <= set(diag)
     usb_count = len([d for d in devices if d["kind"] == "usb"])
-    assert diag["camera_count"] == usb_count
-    # 没有任何 USB 相机时必须给出排查提示，而不是静默返回虚拟相机
-    if usb_count == 0:
-        assert diag["hint"]
+    assert diag["candidate_count"] == usb_count
+    if sys.platform.startswith("linux"):
+        # Linux 实际检测到的数量等于 /dev/video* 节点数，候选也相同
+        assert diag["camera_count"] == usb_count
+        if usb_count == 0:
+            assert diag["hint"]
+    else:
+        # 索引型后端：候选 6 个，但实际检测数量未知（None）或由 PnP 给出
+        assert usb_count == 6
+        assert diag["camera_count"] is None or diag["camera_count"] >= 0
+
+
+def test_windows_names_cache_bypass(monkeypatch):
+    import app.camera as cam
+
+    calls = []
+
+    def fake_powershell(script, timeout=4.0):
+        calls.append(script)
+        return "icspring camera\nicspring camera\n"
+
+    monkeypatch.setattr(cam, "_run_powershell", fake_powershell)
+    monkeypatch.setattr(cam, "_WIN_NAMES_CACHE", None)
+    assert cam._windows_camera_names() == ["icspring camera", "icspring camera"]
+    assert len(calls) == 1
+    # 默认走缓存
+    cam._windows_camera_names()
+    assert len(calls) == 1
+    # 手动刷新绕过缓存
+    cam._windows_camera_names(use_cache=False)
+    assert len(calls) == 2
+
+
+def test_windows_enumeration_uses_generic_indices_and_pnp_diagnostics(monkeypatch):
+    import app.camera as cam
+
+    monkeypatch.setattr(cam.sys, "platform", "win32")
+    monkeypatch.setattr(cam, "_WIN_NAMES_CACHE", None)
+    monkeypatch.setattr(cam, "_run_powershell", lambda script, timeout=4.0: "icspring camera\n")
+
+    devices, diag = cam.enumerate_devices()
+    usb = [d for d in devices if d["kind"] == "usb"]
+    assert [d["id"] for d in usb] == ["0", "1", "2", "3", "4", "5"]
+    # 名称不直接拼到索引标签上，只作为诊断信息
+    assert all("icspring" not in d["label"] for d in usb)
+    assert diag["camera_count"] == 1
+    assert diag["pnp_cameras"] == ["icspring camera"]
+    assert diag["candidate_count"] == 6
+
+    # 枚举成功但为空：报告 0，而不是候选数量 6
+    monkeypatch.setattr(cam, "_WIN_NAMES_CACHE", None)
+    monkeypatch.setattr(cam, "_run_powershell", lambda script, timeout=4.0: "")
+    _, diag_empty = cam.enumerate_devices()
+    assert diag_empty["camera_count"] == 0
+    assert diag_empty["candidate_count"] == 6
+
+    # 枚举失败：数量未知
+    monkeypatch.setattr(cam, "_WIN_NAMES_CACHE", None)
+    monkeypatch.setattr(cam, "_run_powershell", lambda script, timeout=4.0: None)
+    _, diag_fail = cam.enumerate_devices()
+    assert diag_fail["camera_count"] is None
+    assert diag_fail["candidate_count"] == 6
