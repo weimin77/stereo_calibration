@@ -93,6 +93,25 @@ def create_app(session: CalibrationSession | None = None,
     async def status():
         return sess.status()
 
+    # ---- WSL USB 转发 ----
+    @app.get("/api/usb_forward")
+    def usb_forward(refresh: bool = Query(default=False)):
+        return sess.usb_forward_status(refresh=refresh)
+
+    @app.post("/api/usb_forward/attach")
+    def usb_forward_attach(payload: dict = Body(...)):
+        busid = payload.get("busid")
+        if not isinstance(busid, str) or not busid.strip():
+            raise SessionError("缺少 busid 参数", 400)
+        return sess.usb_forward_attach(busid.strip())
+
+    @app.post("/api/usb_forward/detach")
+    def usb_forward_detach(payload: dict = Body(...)):
+        busid = payload.get("busid")
+        if not isinstance(busid, str) or not busid.strip():
+            raise SessionError("缺少 busid 参数", 400)
+        return sess.usb_forward_detach(busid.strip())
+
     @app.get("/api/stream/{side}")
     async def stream(side: str, request: Request):
         if side not in ("left", "right"):

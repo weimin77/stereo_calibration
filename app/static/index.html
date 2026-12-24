@@ -47,6 +47,17 @@
           <select id="cfg-right-device"></select>
         </label>
         <p class="hint device-hint hidden" id="device-hint"></p>
+        <div class="usb-forward hidden" id="usb-forward">
+          <div class="uf-head">
+            <span class="uf-title">WSL USB 转发</span>
+            <button class="btn tiny" id="btn-uf-refresh" type="button">刷新</button>
+          </div>
+          <div class="hint" id="uf-hint"></div>
+          <div class="uf-list" id="uf-list"></div>
+          <label class="uf-more hidden" id="uf-more-wrap">
+            <input type="checkbox" id="uf-show-all"> 显示全部 USB 设备（谨慎操作）
+          </label>
+        </div>
         <label class="field">
           <span>分辨率</span>
           <select id="cfg-resolution">

@@ -33,6 +33,7 @@ from .camera import (
 from .checkerboard import Detection, annotate_frame, detect_in_image
 from .config import CAMERA_FIELDS, AppConfig, ConfigStore, data_root, validate_update
 from .samples import SampleStore
+from .usb_forward import USBIP_PREFIX, UsbForwardError, UsbForwardManager
 
 DETECT_INTERVAL_S = 0.045      # 单侧检测节流 (~20fps)
 LOOP_INTERVAL_S = 0.01
@@ -117,6 +118,7 @@ class CalibrationSession:
         }
         self._rectify_cache: dict | None = None
         self._device_diagnostics: dict = {}
+        self.usb_forward = UsbForwardManager(self.root)
 
         self._load_persisted_result()
 
@@ -140,6 +142,11 @@ class CalibrationSession:
         self.disconnect_cameras()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        try:
+            # 把本次会话通过 USB/IP 转发进来的相机归还 Windows
+            self.usb_forward.detach_owned()
+        except Exception:
+            pass
 
     def _load_persisted_result(self) -> None:
         result = load_result(self.results_dir)
@@ -225,9 +232,56 @@ class CalibrationSession:
         with self._lock:
             return dict(self._device_diagnostics)
 
+    # ------------------------------------------------------------------
+    # WSL USB 转发
+    # ------------------------------------------------------------------
+    def usb_forward_status(self, refresh: bool = False) -> dict:
+        return self.usb_forward.status(force=refresh)
+
+    def usb_forward_attach(self, busid: str) -> dict:
+        try:
+            entry = self.usb_forward.attach(busid)
+        except UsbForwardError as exc:
+            raise SessionError(str(exc), 409)
+        return {"attached": busid, "mapping": entry, "status": self.usb_forward.status()}
+
+    def usb_forward_detach(self, busid: str) -> dict:
+        cfg = self.config_store.get()
+        using = any(
+            getattr(cfg, f"{side}_device") == f"{USBIP_PREFIX}{busid}" for side in ("left", "right")
+        )
+        if using and self.status()["any_active"]:
+            raise SessionError("该设备正在预览/采集中，请先断开相机再归还给 Windows", 409)
+        try:
+            self.usb_forward.detach(busid)
+        except UsbForwardError as exc:
+            raise SessionError(str(exc), 409)
+        return {"detached": busid, "status": self.usb_forward.status()}
+
     def _board_getter(self):
         cfg = self.config_store.get()
         return cfg.board_cols, cfg.board_rows, cfg.square_size_mm
+
+    def _resolve_device_nodes(self, cfg: AppConfig) -> dict[str, str]:
+        """把配置中的设备标识解析为 CameraStream 可用的设备。
+
+        `usbip:<BUSID>` 会在 WSL 中按需 bind/attach 并映射为 /dev/videoN；
+        `virtual:*` 与普通设备索引/路径原样返回。
+        """
+        nodes: dict[str, str] = {}
+        for side in ("left", "right"):
+            raw = getattr(cfg, f"{side}_device")
+            if raw.startswith(USBIP_PREFIX):
+                busid = raw[len(USBIP_PREFIX):]
+                try:
+                    nodes[side] = self.usb_forward.resolve_device(busid)
+                except UsbForwardError as exc:
+                    raise SessionError(str(exc), 409)
+            else:
+                nodes[side] = raw
+        if nodes["left"] == nodes["right"]:
+            raise SessionError("左右相机不能选择同一个设备", 400)
+        return nodes
 
     def connect(self, data: dict) -> dict:
         # 只接受配置字段
@@ -235,21 +289,25 @@ class CalibrationSession:
         if not cam_update:
             raise SessionError("缺少相机配置参数", 400)
         new_cfg = self.config_store.update(cam_update)
+        # 先解析设备（WSL 下可能触发 USB/IP 转发，耗时较长），失败时保留当前连接
+        resolved = self._resolve_device_nodes(new_cfg)
         self.disconnect_cameras()
         with self._lock:
             self._reset_detection_locked()
             self._auto["enabled"] = False
             self._auto["stable_count"] = 0
             virtual_source: VirtualPairSource | None = None
-            for side, device in (("left", new_cfg.left_device), ("right", new_cfg.right_device)):
-                if device.startswith(VIRTUAL_PREFIX):
+            for side in ("left", "right"):
+                configured = getattr(new_cfg, f"{side}_device")
+                device = resolved[side]
+                if configured.startswith(VIRTUAL_PREFIX):
                     if virtual_source is None:
                         virtual_source = VirtualPairSource(
                             new_cfg.width, new_cfg.height, new_cfg.fps,
                             self._rig_hub, self._board_getter,
                         )
                     stream = VirtualCameraStream(
-                        side, device, new_cfg.width, new_cfg.height, new_cfg.fps,
+                        side, configured, new_cfg.width, new_cfg.height, new_cfg.fps,
                         self._rig_hub, self._board_getter, source=virtual_source,
                     )
                 else:

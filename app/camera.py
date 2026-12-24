@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import glob
-import os
 import re
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -18,6 +15,12 @@ import cv2
 import numpy as np
 
 from .synthetic import BoardSpec, VirtualStereoRig
+from .usb_forward import (
+    UsbForwardError,
+    is_wsl,
+    run_powershell,
+    windows_devices,
+)
 
 VIRTUAL_PREFIX = "virtual:"
 VIRTUAL_DEVICES = [
@@ -43,40 +46,9 @@ def _capture_backend() -> int:
     return cv2.CAP_ANY
 
 
-def _is_wsl(env: dict | None = None, proc_version_path: str | Path = "/proc/version") -> bool:
-    """判断当前 Linux 是否运行在 WSL 中（WSL 默认无法访问 Windows 主机的 USB 相机）。"""
-    env = os.environ if env is None else env
-    if env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP"):
-        return True
-    try:
-        content = Path(proc_version_path).read_text(encoding="utf-8", errors="ignore").lower()
-    except OSError:
-        return False
-    return "microsoft" in content or "wsl" in content
-
-
-def _run_powershell(script: str, timeout: float = 4.0) -> str | None:
-    """调用本机 PowerShell（Windows 原生或 WSL 互操作），失败时返回 None。"""
-    exe = shutil.which("powershell.exe") or shutil.which("powershell")
-    if exe is None:
-        fallback = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-        if Path(fallback).is_file():
-            exe = fallback
-    if exe is None:
-        return None
-    kwargs: dict = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.run(
-            [exe, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, timeout=timeout, **kwargs,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.decode("utf-8", errors="replace")
+# 保留旧名称供测试与外部引用
+_is_wsl = is_wsl
+_run_powershell = run_powershell
 
 
 _WIN_NAMES_CACHE: tuple[float, list[str] | None] | None = None
@@ -194,27 +166,64 @@ def enumerate_devices(refresh: bool = False) -> tuple[list[dict], dict]:
         "hint": None,
     }
     if sys.platform.startswith("linux"):
-        is_wsl = _is_wsl()
-        diag["is_wsl"] = is_wsl
+        wsl = _is_wsl()
+        diag["is_wsl"] = wsl
         devices = _linux_video_devices()
         diag["camera_count"] = len(devices)
-        if not devices:
-            if is_wsl:
-                host = _windows_camera_names(use_cache=not refresh)
-                diag["host_cameras"] = host
-                if host:
-                    diag["hint"] = (
-                        f"当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机"
-                        f"（Windows 检测到 {len(host)} 个：{'、'.join(host)}）。"
-                        "请在 Windows 上直接运行本程序（pip install -r requirements.txt 后执行 "
-                        "python run.py），再用浏览器打开 http://localhost:8000。"
-                    )
+        if wsl:
+            # WSL 内通过 usbipd-win 转发 Windows 相机：未转发的相机类设备作为可选项，
+            # 连接时自动 bind/attach 并解析为 /dev/videoN
+            forwarded: list[str] = []
+            try:
+                win_devs = windows_devices(force=refresh)
+                diag["windows_usb_devices"] = [d.to_dict() for d in win_devs]
+                for d in win_devs:
+                    if not d.is_camera:
+                        continue
+                    if d.attached:
+                        # 已转发进 WSL 的相机已作为 /dev/videoN 节点列出，不再重复添加
+                        forwarded.append(f"{d.busid}({d.description})")
+                        continue
+                    devices.append({
+                        "id": f"usbip:{d.busid}",
+                        "label": f"{d.description} ({d.busid}，USB 转发)",
+                        "kind": "usbip",
+                    })
+                diag["usb_forward_ready"] = True
+            except UsbForwardError as exc:
+                diag["usb_forward_ready"] = False
+                diag["usb_forward_error"] = str(exc)
+            diag["forwarded_devices"] = forwarded
+            pending = [d for d in devices if d["kind"] == "usbip"]
+            if not diag["camera_count"] and pending:
+                names = "、".join(d["label"] for d in pending)
+                diag["hint"] = (
+                    f"WSL 中尚未接入相机，但检测到 Windows 主机相机：{names}。"
+                    "在左侧选择两个相机设备并点击“应用设置并连接”，"
+                    "程序会自动通过 USB/IP 转发（首次绑定需要管理员权限，会弹出 UAC 确认），"
+                    "或在“WSL USB 转发”列表中先转发。"
+                )
+            elif not devices:
+                err = diag.get("usb_forward_error")
+                if err:
+                    diag["hint"] = f"WSL 内未发现 /dev/video* 设备，且 USB 转发暂不可用：{err}"
                 else:
-                    diag["hint"] = (
-                        "当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机。"
-                        "请在 Windows 上直接运行本程序（python run.py），再用浏览器打开 http://localhost:8000。"
-                    )
-            else:
+                    host = _windows_camera_names(use_cache=not refresh)
+                    diag["host_cameras"] = host
+                    if host:
+                        diag["hint"] = (
+                            f"当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机"
+                            f"（Windows 检测到 {len(host)} 个：{'、'.join(host)}）。"
+                            "请安装 usbipd-win 后通过 USB 转发接入，或在 Windows 上直接运行本程序"
+                            "（pip install -r requirements.txt 后执行 python run.py），再用浏览器打开 http://localhost:8000。"
+                        )
+                    else:
+                        diag["hint"] = (
+                            "当前后端运行在 WSL 内，未发现 /dev/video* 设备，也未检测到可转发的 Windows 相机。"
+                            "请确认相机已连接，或安装 usbipd-win 后通过 USB 转发接入。"
+                        )
+        else:
+            if not devices:
                 diag["hint"] = (
                     "未发现 /dev/video* 设备。请确认相机已连接、内核已加载 uvcvideo 模块，"
                     "且当前用户属于 video 组（可用 v4l2-ctl --list-devices 或 ls /dev/video* 检查）。"

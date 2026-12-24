@@ -131,6 +131,35 @@ p { margin: 0; }
 .sidebar .card > h2 { margin-bottom: 12px; }
 .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .hint { color: var(--muted); font-size: 11.5px; line-height: 1.55; margin-top: 2px; }
+.usb-forward {
+  border: 1px solid var(--border-soft);
+  background: var(--bg-soft);
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.uf-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.uf-title { font-size: 12.5px; font-weight: 600; color: var(--text-soft); }
+.uf-list { display: flex; flex-direction: column; }
+.uf-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px dashed var(--border-soft);
+}
+.uf-item:first-child { border-top: none; }
+.uf-info { flex: 1; min-width: 0; }
+.uf-name { font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uf-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uf-state { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; white-space: nowrap; }
+.uf-state.attached { background: var(--ok-soft); color: var(--ok); }
+.uf-state.shared { background: var(--accent-soft); color: var(--accent); }
+.uf-state.off { background: rgba(130, 145, 165, 0.12); color: var(--muted); }
+.uf-more { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.uf-more.hidden { display: none; }
 .device-hint {
   color: #ffd88a;
   background: var(--warn-soft);

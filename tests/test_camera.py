@@ -70,11 +70,12 @@ def test_enumerate_devices_always_contains_virtual_and_diagnostics():
     assert {"platform", "is_wsl", "camera_count", "candidate_count", "pnp_cameras",
             "host_cameras", "hint"} <= set(diag)
     usb_count = len([d for d in devices if d["kind"] == "usb"])
-    assert diag["candidate_count"] == usb_count
+    usbip_count = len([d for d in devices if d["kind"] == "usbip"])
+    assert diag["candidate_count"] == usb_count + usbip_count
     if sys.platform.startswith("linux"):
-        # Linux 实际检测到的数量等于 /dev/video* 节点数，候选也相同
+        # Linux 实际检测到的数量等于 /dev/video* 节点数（WSL 下不含尚未转发的 USB/IP 候选）
         assert diag["camera_count"] == usb_count
-        if usb_count == 0:
+        if usb_count + usbip_count == 0:
             assert diag["hint"]
     else:
         # 索引型后端：候选 6 个，但实际检测数量未知（None）或由 PnP 给出
@@ -142,3 +143,69 @@ def test_windows_enumeration_uses_generic_indices_and_pnp_diagnostics(monkeypatc
     _, diag_fail = cam.enumerate_devices()
     assert diag_fail["camera_count"] is None
     assert diag_fail["candidate_count"] == 6
+
+
+def test_enumerate_wsl_lists_windows_cameras_as_usbip_candidates(monkeypatch):
+    import app.camera as cam
+    from app.usb_forward import UsbipdDevice
+
+    cam_dev = UsbipdDevice(busid="2-1", vidpid="32e6:9251", description="icspring camera",
+                           state="Not shared", shared=False, attached=False, is_camera=True)
+    attached = UsbipdDevice(busid="2-2", vidpid="32e6:9251", description="icspring camera",
+                            state="Attached", shared=True, attached=True, is_camera=True)
+    bluetooth = UsbipdDevice(busid="1-14", vidpid="0bda:4853", description="Realtek Bluetooth Adapter",
+                             state="Not shared", shared=False, attached=False, is_camera=False)
+    monkeypatch.setattr(cam.sys, "platform", "linux")
+    monkeypatch.setattr(cam, "_is_wsl", lambda: True)
+    monkeypatch.setattr(cam, "_linux_video_devices", lambda: [
+        {"id": "2", "label": "icspring camera (/dev/video2)", "kind": "usb"}
+    ])
+    monkeypatch.setattr(cam, "windows_devices", lambda force=False: [cam_dev, attached, bluetooth])
+
+    devices, diag = cam.enumerate_devices(refresh=True)
+    by_id = {d["id"]: d for d in devices}
+    # 未转发的相机作为 usbip 候选；已转发的只以 /dev/videoN 出现，不重复；蓝牙不出现
+    assert "usbip:2-1" in by_id
+    assert by_id["usbip:2-1"]["kind"] == "usbip"
+    assert "usbip:2-2" not in by_id
+    assert "usbip:1-14" not in by_id
+    assert diag["camera_count"] == 1
+    assert diag["candidate_count"] == 2
+    assert diag["forwarded_devices"] == ["2-2(icspring camera)"]
+    assert diag["hint"] is None
+
+
+def test_enumerate_wsl_hints_when_only_windows_cameras_exist(monkeypatch):
+    import app.camera as cam
+    from app.usb_forward import UsbipdDevice
+
+    cam_dev = UsbipdDevice(busid="2-1", vidpid="32e6:9251", description="icspring camera",
+                           state="Not shared", shared=False, attached=False, is_camera=True)
+    monkeypatch.setattr(cam.sys, "platform", "linux")
+    monkeypatch.setattr(cam, "_is_wsl", lambda: True)
+    monkeypatch.setattr(cam, "_linux_video_devices", lambda: [])
+    monkeypatch.setattr(cam, "windows_devices", lambda force=False: [cam_dev])
+
+    devices, diag = cam.enumerate_devices()
+    assert diag["camera_count"] == 0
+    assert [d["id"] for d in devices if d["kind"] == "usbip"] == ["usbip:2-1"]
+    assert "USB/IP" in diag["hint"] and "icspring camera" in diag["hint"]
+
+
+def test_enumerate_wsl_usb_forward_unavailable_hint(monkeypatch):
+    import app.camera as cam
+    from app.usb_forward import UsbForwardError
+
+    def boom(force=False):
+        raise UsbForwardError("未找到 usbipd-win")
+
+    monkeypatch.setattr(cam.sys, "platform", "linux")
+    monkeypatch.setattr(cam, "_is_wsl", lambda: True)
+    monkeypatch.setattr(cam, "_linux_video_devices", lambda: [])
+    monkeypatch.setattr(cam, "windows_devices", boom)
+
+    devices, diag = cam.enumerate_devices()
+    assert [d["id"] for d in devices] == ["virtual:left", "virtual:right"]
+    assert diag["usb_forward_ready"] is False
+    assert "未找到 usbipd-win" in diag["usb_forward_error"]
+    assert "USB 转发暂不可用" in diag["hint"]

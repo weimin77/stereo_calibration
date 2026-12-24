@@ -21,6 +21,7 @@ a = Analysis(
         "app.config",
         "app.samples",
         "app.synthetic",
+        "app.usb_forward",
     ],
     hookspath=[],
     hooksconfig={},

@@ -262,3 +262,34 @@ def test_demo_mode_auto_connects(tmp_path):
         assert ready is not None
         assert ready["cameras"]["left"]["kind"] == "virtual"
         assert ready["config"]["left_device"] == "virtual:left"
+
+
+def test_usb_forward_endpoints(client, monkeypatch):
+
+    sess = client.app.state.session
+    calls = []
+
+    def fake_status(force=False):
+        return {"is_wsl": True, "available": True, "devices": [], "mappings": {}, "refresh": force}
+
+    monkeypatch.setattr(sess.usb_forward, "status", fake_status)
+    monkeypatch.setattr(sess.usb_forward, "attach", lambda busid: calls.append(("attach", busid)) or {"video": "0"})
+    monkeypatch.setattr(sess.usb_forward, "detach", lambda busid: calls.append(("detach", busid)))
+
+    res = client.get("/api/usb_forward")
+    assert res.status_code == 200 and res.json()["is_wsl"] is True
+    monkeypatch.setattr(sess.usb_forward, "status", lambda force=False: fake_status(force=force))
+    assert client.get("/api/usb_forward?refresh=1").json()["refresh"] is True
+
+    res = client.post("/api/usb_forward/attach", json={"busid": "2-1"})
+    assert res.status_code == 200
+    assert res.json()["attached"] == "2-1"
+    assert res.json()["mapping"] == {"video": "0"}
+
+    res = client.post("/api/usb_forward/detach", json={"busid": "2-1"})
+    assert res.status_code == 200
+    assert res.json()["detached"] == "2-1"
+    assert calls == [("attach", "2-1"), ("detach", "2-1")]
+
+    assert client.post("/api/usb_forward/attach", json={}).status_code == 400
+    assert client.post("/api/usb_forward/detach", json={"busid": "  "}).status_code == 400

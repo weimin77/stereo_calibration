@@ -78,7 +78,13 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1
 后端必须运行在**能直接访问相机的那台系统**上：
 
 - **Windows**：直接运行 `python run.py`，采集使用 DirectShow 后端。设备下拉列表固定列出 `Camera 0`~`Camera 5` 六个候选索引（DirectShow 按索引打开，OpenCV 不提供设备名枚举）；通过 PnP 读取到的相机真实名称（如 `icspring camera`）仅显示在设备区域提示和 `diagnostics.pnp_cameras` 中，顺序与索引不保证一致。请分别选择左右设备并**以实时预览画面为准**确认哪一个索引对应左/右相机，不要因为没有显示出相机名称就认为设备未被识别。
-- **WSL2（本方法验环境）**：WSL 内没有 `/dev/video*` 与 USB 总线，无法访问 Windows 主机上的 USB 相机。后端运行在 WSL 时浏览器页面会给出黄色提示并列出 Windows 检测到的相机；此时请在 Windows 侧安装依赖并运行 `python run.py`，再访问 `http://localhost:8000`。
+- **WSL2（已支持 USB/IP 转发）**：WSL 内没有 `/dev/video*` 与 USB 总线，默认不能直接打开 Windows 主机上的 USB 相机；本程序通过 [usbipd-win](https://github.com/dorssel/usbipd-win) 把相机转发进 WSL：
+  1. 在 Windows 上以管理员 PowerShell 安装（一次即可）：`winget install --interactive --exact dorssel.usbipd-win`，然后重启 WSL。
+  2. WSL 内需有 `usbip` 客户端（如 `sudo apt install linux-tools-generic`，已在环境自动尝试 `sudo modprobe vhci-hcd` 加载 `vhci-hcd` 模块；若失败会提示手动执行）。
+  3. 启动服务后，WSL 下的设备下拉会自动列出 Windows 主机上的相机类设备（`icspring camera (2-1，USB 转发)` 等）；选择左右两个并点击“应用设置并连接”，程序自动执行 `usbipd bind`（首次需管理员权限，会弹出 UAC 请点“是”）和 `usbipd attach --wsl`，再等待 `/dev/video*` 节点出现并建立 busid 到节点、VID:PID 的映射（保存于数据目录 `usb_forward.json`）。
+  4. 左侧“WSL USB 转发”面板可查看所有 Windows USB 设备、手动“转发到 WSL / 归还 Windows”（默认只列出相机类设备，可勾选显示全部）。停止服务或关闭程序时，会自动把本次会话转发进来的设备归还 Windows；`usbipd bind` 的共享状态会保留，出于安全考虑只在程序内 `detach`，不会取消 bind。
+  5. 仅在 WSL 中生效；Windows 原生与 Linux 原生不走转发。绑定/附加/等待节点失败会以中文提示原因（缺少 usbipd、UAC 被取消、设备被占用、无权限等）。
+  6. 通过 USB/IP 传输带宽有限，实测 640×480 双路约 15 fps（UVC MJPG），标定采集静态棋盘格足够；高分辨率高帧率会受限。
 - **Linux 原生**：相机需出现在 `/dev/video*` 中（`lsusb`、`v4l2-ctl --list-devices` 可检查），当前用户需属于 `video` 组，内核需加载 `uvcvideo`。
 
 排查设备时可直接运行（不启动服务）：
@@ -87,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File build_windows.ps1
 python run.py --list-devices
 ```
 
-输出包含 `devices`（可选项）与 `diagnostics`（`platform`、`is_wsl`、`camera_count`、`host_cameras`、`hint`）。WSL 下会通过 PowerShell 互操作列出 Windows 主机检测到的相机名称。
+输出包含 `devices`（可选项）与 `diagnostics`（`platform`、`is_wsl`、`camera_count`、`host_cameras`、`windows_usb_devices`、`hint`）。WSL 下会通过 usbipd-win 列出 Windows 主机上的 USB 设备，其中相机类设备会作为 `usbip:<BUSID>` 候选出现在 `devices` 中。
 
 ## 标定模型与误差说明
 
@@ -126,7 +132,7 @@ python -m pytest
 
 ## 未验证事项 / 使用限制
 
-- **真实 USB 相机尚未在真机上验证**：最初开发环境为 WSL2，无法访问 `/dev/video*`（仅验证了打开不存在设备时的错误上报与自动重试，以及 Windows 主机的 PnP 相机枚举）。虚拟相机与真实相机共用同一套会话/检测/采集逻辑。
+- **WSL USB 转发已在真机验证**：通过 usbipd-win 5.3 将两台 icspring USB 相机（BUSID 2-1、2-2）转发进 WSL，验证了设备枚举、`usbipd bind`（UAC 提权）/`attach`、VID:PID 与 `/dev/videoN` 映射、双路同时取流（640×480 各约 15 fps）、服务停止时自动 `detach` 归还。未验证：UVC 相机以外的设备、USB/IP 长时间运行稳定性、以及 WSL 内真机上的完整标定采集流程（当前采集环境无合适标定板）。
 - Windows 下相机索引与 PnP 名称的顺序可能不完全一致，请分别选择左右设备并确认预览画面。
 - 左右相机为软件时间戳配对（非硬件触发同步）。静态棋盘格下帧时间差阈值（默认 80 ms）足够；运动较快时请提高帧率、降低分辨率或保持棋盘格静止，避免左右帧姿态不一致导致重投影误差变大。
 - 未实现自动删除最差样本（给出提示，由用户手动删除）；未实现焦距/畸变先验约束。

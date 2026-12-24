@@ -120,3 +120,73 @@ def test_format_url_host():
     assert _format_url_host("::") == "[::1]"
     assert _format_url_host("::1") == "[::1]"
     assert _format_url_host("fe80::1") == "[fe80::1]"
+
+
+def test_browser_not_opened_without_ready_signal(monkeypatch):
+    import threading
+
+    import run as run_mod
+
+    opened: list[str] = []
+    monkeypatch.setattr(run_mod.webbrowser, "open", lambda url: opened.append(url) or True)
+    event = threading.Event()
+    assert run_mod._open_browser_after_ready(event, "http://127.0.0.1:8000", timeout=0.05) is False
+    assert opened == []
+
+
+def test_browser_opened_after_ready_signal(monkeypatch):
+    import threading
+
+    import run as run_mod
+
+    opened: list[str] = []
+    monkeypatch.setattr(run_mod.webbrowser, "open", lambda url: opened.append(url) or True)
+    event = threading.Event()
+    event.set()
+    assert run_mod._open_browser_after_ready(event, "http://127.0.0.1:8000", timeout=1.0) is True
+    assert opened == ["http://127.0.0.1:8000"]
+
+
+def test_ready_event_not_set_when_port_bind_fails(tmp_path):
+    import socket
+    import threading
+
+    import pytest
+    import uvicorn
+
+    from app.server import create_app
+    from run import _create_server
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        port = busy.getsockname()[1]
+        app = create_app(data_dir=tmp_path / "busy")
+        ready = threading.Event()
+        server = _create_server(uvicorn, app, "127.0.0.1", port, ready)
+        with pytest.raises(SystemExit):
+            server.run()
+        assert not server.started
+        assert not ready.is_set()
+
+
+def test_ready_event_set_after_successful_bind(tmp_path):
+    import threading
+
+    import uvicorn
+
+    from app.server import create_app
+    from run import _create_server, _free_port
+
+    port = _free_port("127.0.0.1", 18000)
+    app = create_app(data_dir=tmp_path / "ok")
+    ready = threading.Event()
+    server = _create_server(uvicorn, app, "127.0.0.1", port, ready)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(15.0), "服务器未在超时内成功监听"
+        assert server.started
+    finally:
+        server.should_exit = True
+        thread.join(10.0)

@@ -13,7 +13,6 @@ import os
 import socket
 import sys
 import threading
-import time
 import webbrowser
 
 
@@ -48,28 +47,27 @@ def _format_url_host(host: str) -> str:
     return host
 
 
-def _probe_host(host: str) -> str:
-    """本机探测服务是否就绪时使用的主机名（通配监听地址转为本机回环地址）。"""
-    if host in ("0.0.0.0", ""):
-        return "127.0.0.1"
-    if host in ("::", "0:0:0:0:0:0:0:0"):
-        return "::1"
-    return host.strip("[]")
-
-
-def _open_browser_when_ready(url: str, host: str, port: int, timeout: float = 30.0) -> None:
-    probe_host = _probe_host(host)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((probe_host, port), timeout=0.5):
-                break
-        except OSError:
-            time.sleep(0.15)
+def _open_browser_after_ready(ready_event: threading.Event, url: str, timeout: float = 30.0) -> bool:
+    """等待本程序成功监听后再打开浏览器；超时（未成功绑定端口）则不打开。"""
+    if not ready_event.wait(timeout):
+        return False
     try:
-        webbrowser.open(url)
+        return bool(webbrowser.open(url))
     except Exception:
-        pass
+        return False
+
+
+def _create_server(uvicorn_module, app, host: str, port: int, ready_event: threading.Event):
+    """创建 Uvicorn Server，仅在套接字成功绑定并开始监听后置位 ready_event。"""
+
+    class _ReadyServer(uvicorn_module.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                ready_event.set()
+
+    config = uvicorn_module.Config(app, host=host, port=port, log_level="info", access_log=False)
+    return _ReadyServer(config)
 
 
 def main() -> None:
@@ -110,9 +108,12 @@ def main() -> None:
 
     app = create_app(data_dir=args.data_dir, demo=args.demo)
 
+    ready_event = threading.Event()
+    server = _create_server(uvicorn, app, args.host, port, ready_event)
+
     should_open = (frozen or args.open_browser) and not args.no_browser
     if should_open:
-        threading.Thread(target=_open_browser_when_ready, args=(url, args.host, port),
+        threading.Thread(target=_open_browser_after_ready, args=(ready_event, url),
                          name="open-browser", daemon=True).start()
 
     print("=" * 56)
@@ -120,7 +121,7 @@ def main() -> None:
     print(f" 浏览器打开: {url}")
     print(" 关闭本窗口（或按 Ctrl+C）即可停止程序")
     print("=" * 56, flush=True)
-    uvicorn.run(app, host=args.host, port=port, log_level="info", access_log=False)
+    server.run()
 
 
 if __name__ == "__main__":

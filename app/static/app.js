@@ -8,6 +8,9 @@
     config: null,
     devices: [],
     deviceDiagnostics: null,
+    usbForward: null,
+    usbForwardBusy: false,
+    ufShowAll: false,
     status: null,
     samples: { list: [], version: -1, count: 0 },
     calib: { data: null, loadedKey: null, fetching: false, starting: false },
@@ -86,7 +89,104 @@
 
   function deviceLabel(id) {
     const d = state.devices.find((x) => x.id === String(id));
-    return d ? d.label : `设备 ${id}`;
+    if (d) return d.label;
+    if (String(id).startsWith("usbip:")) return `USB 转发 ${String(id).slice(6)}`;
+    return `设备 ${id}`;
+  }
+
+  async function loadUsbForward(refresh = false) {
+    try {
+      const data = await api(`/api/usb_forward${refresh ? "?refresh=1" : ""}`);
+      state.usbForward = data;
+      renderUsbForward();
+    } catch (err) {
+      state.usbForward = null;
+      renderUsbForward();
+    }
+  }
+
+  function usbStateBadge(dev) {
+    if (dev.attached) return ['attached', dev.video ? `已转发 /dev/video${dev.video}` : "已转发"];
+    if (dev.shared) return ["shared", "已共享"];
+    return ["off", "未共享"];
+  }
+
+  function renderUsbForward() {
+    const panel = $("usb-forward");
+    const data = state.usbForward;
+    if (!data || !data.is_wsl) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const hint = data.error || data.instructions ||
+      "将 Windows 主机上的 USB 相机转发进 WSL：首次绑定需管理员权限（弹出 UAC 请点“是”）。转发后在左侧设备下拉选择对应相机，或直接选择带“USB 转发”的设备后点击“应用设置并连接”。";
+    $("uf-hint").textContent = hint;
+    const all = data.devices || [];
+    const cameras = all.filter((d) => d.is_camera);
+    const showAll = state.ufShowAll;
+    const list = $("uf-list");
+    list.innerHTML = "";
+    if (!data.available) {
+      $("uf-more-wrap").classList.add("hidden");
+      return;
+    }
+    $("uf-more-wrap").classList.remove("hidden");
+    $("uf-show-all").checked = showAll;
+    const visible = showAll ? all : cameras;
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = showAll ? "未发现 Windows USB 设备" : "未发现相机类 USB 设备，可勾选下方“显示全部 USB 设备”手动选择";
+      list.appendChild(empty);
+    }
+    for (const dev of visible) {
+      const item = document.createElement("div");
+      item.className = "uf-item";
+      const info = document.createElement("div");
+      info.className = "uf-info";
+      const name = document.createElement("div");
+      name.className = "uf-name";
+      name.textContent = dev.description || `USB ${dev.busid}`;
+      const sub = document.createElement("div");
+      sub.className = "uf-sub";
+      const mapped = dev.video !== null && dev.video !== undefined ? ` → /dev/video${dev.video}` : "";
+      sub.textContent = `${dev.busid} · ${dev.vidpid}${mapped}`;
+      info.appendChild(name);
+      info.appendChild(sub);
+      item.appendChild(info);
+      const [cls, text] = usbStateBadge(dev);
+      const badge = document.createElement("span");
+      badge.className = `uf-state ${cls}`;
+      badge.textContent = text;
+      item.appendChild(badge);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn tiny ${dev.attached ? "ghost" : ""}`;
+      btn.textContent = dev.attached ? "归还 Windows" : "转发到 WSL";
+      btn.disabled = state.usbForwardBusy;
+      btn.addEventListener("click", () => toggleUsbForward(dev));
+      item.appendChild(btn);
+      list.appendChild(item);
+    }
+  }
+
+  async function toggleUsbForward(dev) {
+    if (state.usbForwardBusy) return;
+    state.usbForwardBusy = true;
+    renderUsbForward();
+    const action = dev.attached ? "detach" : "attach";
+    try {
+      await api(`/api/usb_forward/${action}`, { method: "POST", body: { busid: dev.busid } });
+      toast(dev.attached ? `已将 ${dev.description || dev.busid} 归还 Windows` : `已将 ${dev.description || dev.busid} 转发到 WSL`, "success");
+    } catch (err) {
+      toast(err.message, "error", 5000);
+    } finally {
+      state.usbForwardBusy = false;
+      await loadUsbForward(true);
+      await loadDevices();
+      pollStatus();
+    }
   }
 
   // ------------------------------------------------------------------
@@ -116,12 +216,26 @@
 
   function renderDeviceSelects() {
     const cfg = state.config || {};
+    const st = state.status || {};
     for (const side of ["left", "right"]) {
       const sel = $(`cfg-${side}-device`);
-      const current = cfg[`${side}_device`] !== undefined ? String(cfg[`${side}_device`]) : sel.value;
+      let current = cfg[`${side}_device`] !== undefined ? String(cfg[`${side}_device`]) : sel.value;
+      // 已选 usbip 设备连接后会解析为 /dev/videoN 节点，此时下拉框跟随显示节点
+      const cam = st.cameras ? st.cameras[side] : null;
+      if (current.startsWith("usbip:") && cam && cam.device !== undefined && String(cam.device) !== current) {
+        const nodeId = String(cam.device);
+        if (state.devices.some((d) => d.id === nodeId)) current = nodeId;
+      }
       const list = [...state.devices];
       if (current && !list.some((d) => d.id === current)) {
-        list.push({ id: current, label: `设备 ${current}（未在列表中发现）`, kind: "usb" });
+        const isUsbip = current.startsWith("usbip:");
+        list.push({
+          id: current,
+          label: isUsbip
+            ? `USB 转发 ${current.slice(6)}（连接时自动识别 /dev/video）`
+            : `设备 ${current}（未在列表中发现）`,
+          kind: isUsbip ? "usbip" : "usb",
+        });
       }
       sel.innerHTML = "";
       for (const d of list) {
@@ -130,7 +244,9 @@
         opt.textContent = d.label;
         sel.appendChild(opt);
       }
-      if (current) sel.value = current;
+      if (current && list.some((d) => d.id === current)) sel.value = current;
+      // 下拉框实际选中的值同步回配置，避免后续连接仍提交旧的 usbip 占位项
+      if (current && current !== String(cfg[`${side}_device`])) cfg[`${side}_device`] = current;
     }
   }
 
@@ -202,7 +318,12 @@
     const upper = side === "left" ? "L" : "R";
 
     const camName = $(`${side}-cam-name`);
-    camName.textContent = cam.device !== undefined ? `${deviceLabel(cam.device)}` : "";
+    const configured = st.config ? String(st.config[`${side}_device`] || "") : "";
+    if (configured.startsWith("usbip:")) {
+      camName.textContent = `USB 转发 ${configured.slice(6)} → /dev/video${cam.device}`;
+    } else {
+      camName.textContent = cam.device !== undefined ? `${deviceLabel(cam.device)}` : "";
+    }
 
     const badge = $(`${side}-badge`);
     badge.classList.remove("ok", "warn", "off");
@@ -479,6 +600,8 @@
     btn.textContent = "正在连接…";
     try {
       const st = await api("/api/cameras/connect", { method: "POST", body: payload });
+      await loadDevices();
+      if (state.usbForward) await loadUsbForward(true);
       resetStreams();
       applyStatus(st);
       toast("已发送连接请求，正在打开相机…", "success");
@@ -904,7 +1027,18 @@
   // 事件绑定
   // ------------------------------------------------------------------
   function bindEvents() {
-    $("btn-refresh-devices").addEventListener("click", () => loadDevices(true));
+    $("btn-refresh-devices").addEventListener("click", () => {
+      loadDevices(true);
+      loadUsbForward(true);
+    });
+    $("btn-uf-refresh").addEventListener("click", () => {
+      loadUsbForward(true);
+      loadDevices(true);
+    });
+    $("uf-show-all").addEventListener("change", (e) => {
+      state.ufShowAll = !!e.target.checked;
+      renderUsbForward();
+    });
     $("btn-connect").addEventListener("click", connectCameras);
     $("btn-disconnect").addEventListener("click", disconnectCameras);
     $("btn-capture").addEventListener("click", captureImage);
@@ -1000,6 +1134,7 @@
       toast(err.message, "error", 6000);
     }
     loadDevices();
+    loadUsbForward();
     await refreshSamples();
     try {
       const calib = await api("/api/calibration");

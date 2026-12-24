@@ -37,6 +37,23 @@ if (-not (Test-Path $python)) {
 Assert-ExitCode "升级 pip"
 & $python -m pip install -r requirements-build.txt
 Assert-ExitCode "安装构建依赖"
+# PyInstaller --noconfirm 会先删除 dist\StereoCalibration 再重建；
+# 若用户已在 dist 中运行过程序并产生 data（标定数据），先备份，避免打包丢失
+$distApp = Join-Path $PSScriptRoot "dist\StereoCalibration"
+$userData = Join-Path $distApp "data"
+if (Test-Path -LiteralPath $userData) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backup = Join-Path $PSScriptRoot ("dist\StereoCalibration-userdata-" + $stamp)
+    try {
+        New-Item -ItemType Directory -Path $backup -Force -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath $userData -Destination (Join-Path $backup "data") -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Host "[错误] 备份 dist\StereoCalibration\data 失败：$($_.Exception.Message)，已中止打包。" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[提示] 检测到已有用户数据，已备份到 $backup\data；重新打包后如需继续使用请复制回 dist\StereoCalibration\data。"
+}
+
 & $python -m PyInstaller --noconfirm --clean stereo_calibration.spec
 Assert-ExitCode "PyInstaller 打包"
 & $python packaging\post_build.py
