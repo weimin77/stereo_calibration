@@ -1,12 +1,10 @@
-import time
-
 import numpy as np
 import pytest
 
 from app.checkerboard import detect_in_image
 from app.session import CalibrationSession, SessionError
 from tests.conftest import wait_until
-from tests.helpers import collect_samples, connect_virtual
+from tests.helpers import VIRTUAL_DEVICES, collect_samples, connect_virtual
 
 COLS, ROWS = 9, 6
 
@@ -35,9 +33,9 @@ def test_initial_status(session):
     assert st["calibration"]["state"] == "idle"
 
 
-def test_devices_include_virtual(session):
+def test_device_list_excludes_demo(session):
     ids = [d["id"] for d in session.list_devices()]
-    assert "virtual:left" in ids and "virtual:right" in ids
+    assert "virtual:left" not in ids and "virtual:right" not in ids
 
 
 def test_connect_same_device_rejected(session):
@@ -138,15 +136,43 @@ def test_disconnect_stops_cameras(connected):
     assert st["pair"]["ready"] is False
 
 
-def test_board_config_change_resets_detection(connected):
-    assert connected.status()["pair"]["ready"] is True
-    connected.update_config({"board_cols": 7, "board_rows": 5})
-    st = connected.status()
+def test_board_config_change_resets_detection(session, monkeypatch):
+    # 固定虚拟靶板，避免它随检测配置一起变成 7×5。
+    monkeypatch.setattr(session, "_board_getter", lambda: (COLS, ROWS, 25.0))
+    connect_virtual(session, wait_until)
+    assert session.status()["pair"]["ready"] is True
+    session.update_config({"board_cols": 7, "board_rows": 5})
+    st = session.status()
     assert st["detection"]["left"]["ok"] is False
     assert st["detection"]["left"]["expected"] == 35
     # 等待新配置下重新检测（7x5 棋盘格无法在 9x6 图案上被识别）
-    time.sleep(0.3)
-    assert connected.status()["pair"]["ready"] is False
+    assert wait_until(lambda: all("image_size" in d for d in session.status()["detection"].values()))
+    assert session.status()["pair"]["ready"] is False
+
+
+def test_board_change_during_detection_discards_inflight_results(tmp_path, monkeypatch):
+    # 手动推进一次处理，在第一张图检测时切换规格，确定性地复现旧结果回写。
+    sess = CalibrationSession(root=tmp_path)
+    switched = False
+
+    def switch_during_detection(image, cols, rows):
+        nonlocal switched
+        if not switched:
+            switched = True
+            sess.update_config({"board_cols": 7, "board_rows": 5})
+        return detect_in_image(image, cols, rows)
+
+    try:
+        sess.connect({**VIRTUAL_DEVICES, "board_cols": COLS, "board_rows": ROWS})
+        assert wait_until(lambda: all(cam.latest() is not None for cam in sess._cameras.values()))
+        monkeypatch.setattr("app.session.detect_in_image", switch_during_detection)
+        sess._process_once()
+        assert switched
+        assert all("image_size" not in d for d in sess.status()["detection"].values())
+        sess._process_once()
+        assert all("image_size" in d for d in sess.status()["detection"].values())
+    finally:
+        sess.shutdown()
 
 
 def test_calibration_flow_and_staleness(connected):

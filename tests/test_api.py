@@ -1,5 +1,7 @@
+import io
 import json
-import time
+import re
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,15 +39,29 @@ def connect_virtual_api(client, **overrides):
 def test_index_and_static(client):
     res = client.get("/")
     assert res.status_code == 200
+    assert res.headers["cache-control"] == "no-cache"
     assert "双目相机标定工作台" in res.text
-    assert client.get("/static/app.js").status_code == 200
-    assert client.get("/static/style.css").status_code == 200
+    assert client.get("/static/index.html").text == res.text
+    for asset in ("cloud.js", "matcher.js", "imaging.js", "driver.js", "app.js", "style.css"):
+        url = re.search(rf'/static/{re.escape(asset)}\?v=[a-f0-9]+', res.text)
+        assert url and client.get(url[0]).status_code == 200
+
+
+def test_cloud_script_url_changes_with_content(client, monkeypatch, tmp_path):
+    monkeypatch.setattr("app.server.STATIC_DIR", tmp_path)
+    (tmp_path / "index.html").write_text('<script src="/static/cloud.js"></script>')
+    script = tmp_path / "cloud.js"
+    script.write_text("const useRgb = true;")
+    original = client.get("/").text
+    assert client.get("/").text == original
+    script.write_text("const useRgb = mapRgb.checked;")
+    assert client.get("/").text != original
 
 
 def test_devices_and_config(client):
     data = client.get("/api/devices").json()
     devices = data["devices"]
-    assert any(d["id"] == "virtual:left" for d in devices)
+    assert all(d["kind"] in {"usb", "dshow"} for d in devices)
     assert isinstance(data["diagnostics"], dict)
     assert {"platform", "is_wsl", "camera_count", "candidate_count", "pnp_cameras",
             "host_cameras", "hint"} <= set(data["diagnostics"])
@@ -80,11 +96,10 @@ def test_devices_list_and_diagnostics_same_enumeration(client, monkeypatch):
 
     calls = {"n": 0}
 
-    def fake_enum(refresh=False):
+    def fake_enum(refresh=False, root=None):
         calls["n"] += 1
         count = 2 if calls["n"] % 2 else 5
         devices = [{"id": str(i), "label": f"Camera {i}", "kind": "usb"} for i in range(count)]
-        devices += [{"id": "virtual:left", "label": "虚拟左相机", "kind": "virtual"}]
         diag = {
             "platform": "win32", "is_wsl": False, "camera_count": count,
             "candidate_count": count, "pnp_cameras": ["x"] * count,
@@ -177,17 +192,19 @@ def test_capture_unknown_device_reports_error(client):
     client.post("/api/cameras/disconnect")
 
 
-def test_calibration_api_flow(client):
+def test_calibration_api_flow(client, rendered, monkeypatch):
     # 无样本时标定返回 400
     res = client.post("/api/calibrate", json={})
     assert res.status_code == 400
     assert "样本不足" in res.json()["detail"]
 
-    connect_virtual_api(client)
-    for _ in range(6):
+    # 用不同位姿的固定双目对，避免按墙钟采样时连续取得几乎相同的靶板姿态。
+    hub = client.app.state.session._rig_hub
+    for pair in rendered[:6]:
+        monkeypatch.setattr(hub, "render", lambda side, *args, pair=pair, **kwargs: pair[side == "right"])
+        connect_virtual_api(client)
         res = client.post("/api/capture")
         assert res.status_code == 200, res.text
-        time.sleep(0.1)
 
     assert client.post("/api/calibrate", json={"bad": 1}).status_code == 400
     res = client.post("/api/calibrate", json={"fix_intrinsics": True, "alpha": 0.0})
@@ -230,6 +247,17 @@ def test_calibration_api_flow(client):
     export_yaml = client.get("/api/calibration/export?format=yaml")
     assert export_yaml.status_code == 200
     assert "K_left" in export_yaml.text and "P2" in export_yaml.text
+    exported = client.get("/api/calibration/export?format=stereo_vision")
+    assert exported.status_code == 200
+    assert exported.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as bundle:
+        config = json.loads(bundle.read("stereo_config.json"))
+        assert config["rectify"]["enabled"]
+        assert config["num_disparities"] % 16 == 0
+        assert config["num_disparities"] + 5 < min(result["image_size"])
+        calib = json.loads(bundle.read(config["calibration"]["stereo_yml"]))
+        assert calib["length_unit"] == "m"
+        assert calib["image_width"] == result["image_size"][0]
     assert client.get("/api/calibration/export?format=xml").status_code == 400
 
     # 删除样本后结果过期
@@ -264,32 +292,65 @@ def test_demo_mode_auto_connects(tmp_path):
         assert ready["config"]["left_device"] == "virtual:left"
 
 
-def test_usb_forward_endpoints(client, monkeypatch):
+def test_usb_forward_removed(client):
+    assert client.get("/api/usb_forward").status_code == 404
+    for action in ("attach", "detach"):
+        assert client.post(f"/api/usb_forward/{action}", json={"busid": "2-1"}).status_code == 404
+    res = client.post("/api/cameras/connect", json={"left_device": "usbip:2-1"})
+    assert res.status_code == 400
 
-    sess = client.app.state.session
-    calls = []
 
-    def fake_status(force=False):
-        return {"is_wsl": True, "available": True, "devices": [], "mappings": {}, "refresh": force}
+def test_browser_pair_capture(client, rig, board):
+    import cv2
+    import numpy as np
 
-    monkeypatch.setattr(sess.usb_forward, "status", fake_status)
-    monkeypatch.setattr(sess.usb_forward, "attach", lambda busid: calls.append(("attach", busid)) or {"video": "0"})
-    monkeypatch.setattr(sess.usb_forward, "detach", lambda busid: calls.append(("detach", busid)))
+    cfg = dict(left_device="browser:a", right_device="browser:b", width=640, height=480)
+    connect = "/api/cameras/connect"
+    assert client.post(connect, json={**cfg, "right_device": "0"}).status_code == 400
+    token = client.post(connect, json=cfg).json()["browser_token"]
+    headers = {"X-Camera-Token": token}
+    pair = "/api/cameras/browser-pair?delta_ms=-23"
+    images = {}
+    files = {}
+    for side in ("left", "right"):
+        img = rig.render_side(side, *rig.pose_at(1.23), board, add_noise=False)
+        img[:10] = (12, 100, 240)
+        images[side] = img
+        files[side] = (side + ".png", cv2.imencode(".png", img)[1].tobytes(), "image/png")
 
-    res = client.get("/api/usb_forward")
-    assert res.status_code == 200 and res.json()["is_wsl"] is True
-    monkeypatch.setattr(sess.usb_forward, "status", lambda force=False: fake_status(force=force))
-    assert client.get("/api/usb_forward?refresh=1").json()["refresh"] is True
+    bad = {**files, "right": ("bad.png", b"broken", "image/png")}
+    assert client.post(pair, headers=headers, files=bad).status_code == 400
+    assert not client.get("/api/status").json()["cameras"]["left"]["connected"]
+    assert client.post(pair, headers=headers, files=files).status_code == 204
+    status = wait_api(client, lambda st: st["pair"]["ready"])
+    assert status["pair"]["sync_diff_ms"] == 23
+    sample = client.post("/api/capture").json()["sample"]
+    for side in images:
+        saved = client.app.state.session.store.load_image(sample, side)
+        np.testing.assert_array_equal(saved, images[side])
+    client.post(connect, json=cfg)
+    assert client.post(pair, headers=headers, files=files).status_code == 409
 
-    res = client.post("/api/usb_forward/attach", json={"busid": "2-1"})
-    assert res.status_code == 200
-    assert res.json()["attached"] == "2-1"
-    assert res.json()["mapping"] == {"video": "0"}
 
-    res = client.post("/api/usb_forward/detach", json={"busid": "2-1"})
-    assert res.status_code == 200
-    assert res.json()["detached"] == "2-1"
-    assert calls == [("attach", "2-1"), ("detach", "2-1")]
+def test_isp_preview_keeps_original_sample(client):
+    import cv2
+    import numpy as np
 
-    assert client.post("/api/usb_forward/attach", json={}).status_code == 400
-    assert client.post("/api/usb_forward/detach", json={"busid": "  "}).status_code == 400
+    from app.checkerboard import Detection
+
+    image = np.full((480, 640, 3), 17, np.uint8)
+    store = client.app.state.session.store
+    sample = store.add(image, image, Detection(False), Detection(False), 9, 6)
+    url = f"/api/samples/{sample['id']}/image/left"
+
+    def read(**params):
+        res = client.get(url, params=params)
+        assert res.status_code == 200
+        return cv2.imdecode(np.frombuffer(res.content, np.uint8), cv2.IMREAD_COLOR)
+
+    assert read(isp=1, full=1).mean() > 50
+    assert read(isp=1).mean() > 50
+    assert read(full=1).mean() == 17
+    assert client.put("/api/config", json={"isp_enabled": False}).status_code == 200
+    assert read(isp=1, full=1).mean() == 17
+    np.testing.assert_array_equal(store.load_image(sample, "left"), image)

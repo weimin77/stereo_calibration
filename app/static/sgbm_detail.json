@@ -1,0 +1,25 @@
+{
+  "_source": "stereo_vision/test_package/resources/sgbm_config.json (91bcd5c), profiles.detail",
+  "matcher_backend": "sgbm",
+  "profile": "detail",
+  "profiles": {
+    "detail": {
+      "block_size": 3,
+      "p1_factor": 8,
+      "p2_factor": 64,
+      "mode": "hh",
+      "uniqueness_ratio": 5
+    }
+  },
+  "working_depth_m": [0.10, 1.00],
+  "min_disparity": 0,
+  "num_disparities": 0,
+  "padding": true,
+  "pre_filter_cap": 31,
+  "disp12_max_diff": 1,
+  "speckle_window_size": 40,
+  "speckle_range": 1,
+  "preprocess": "none",
+  "lr_max_diff_px": 1.5,
+  "depth": {"min_m": 0.0, "max_m": 0.0}
+}

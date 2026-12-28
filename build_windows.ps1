@@ -1,7 +1,13 @@
 ﻿# 在 Windows 上重新打包（需要本机已安装 Python 3.10+，并勾选 Add python.exe to PATH）
 # 用法：在仓库根目录双击 build_windows.bat 或执行 powershell -ExecutionPolicy Bypass -File build_windows.ps1
+param([switch]$WithCalibration)
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
+foreach ($component in @("ffmpeg.exe", "stereo_imaging.dll", "third_party\FFmpeg-build.txt")) {
+    if (-not (Test-Path -LiteralPath "build\win64\runtime\$component")) {
+        throw "缺少 Windows 组件 $component，请先按 README 运行 packaging/build_windows_native.sh"
+    }
+}
 
 function Assert-ExitCode {
     param([string]$Step)
@@ -56,7 +62,13 @@ if (Test-Path -LiteralPath $userData) {
 
 & $python -m PyInstaller --noconfirm --clean stereo_calibration.spec
 Assert-ExitCode "PyInstaller 打包"
-& $python packaging\post_build.py
+if ($WithCalibration) {
+    & $python packaging\prepare_rig.py
+    Assert-ExitCode "准备内置标定"
+    & $python packaging\post_build.py --with-calibration
+} else {
+    & $python packaging\post_build.py
+}
 Assert-ExitCode "生成发行压缩包"
 
 Write-Host "打包完成: dist\StereoCalibration\StereoCalibration.exe 与 dist\StereoCalibration-Windows-x64.zip"

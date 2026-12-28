@@ -65,18 +65,24 @@ class AppConfig:
     width: int = 640
     height: int = 480
     fps: int = 30
+    capture_format: str = "mjpeg"
+    driver_fps: int = 0
     auto_interval_ms: int = 1500
     min_pose_change_px: float = 15.0
     max_sync_diff_ms: float = 80.0
     fix_intrinsics: bool = True
     use_k3: bool = False
     rectify_alpha: float = 0.0
+    isp_enabled: bool = True
+    isp_gamma: float = 2.0
+    isp_contrast: int = 25
+    isp_denoise: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-CAMERA_FIELDS = ("left_device", "right_device", "width", "height", "fps")
+CAMERA_FIELDS = ("left_device", "right_device", "width", "height", "fps", "capture_format", "driver_fps")
 BOARD_FIELDS = ("board_cols", "board_rows", "square_size_mm")
 
 
@@ -113,6 +119,12 @@ def _to_bool(value, name: str) -> bool:
     raise ValueError(f"{name} 必须是布尔值")
 
 
+def _capture_format(value: str) -> str:
+    if value not in ("mjpeg", "yuyv422"):
+        raise ValueError("采集格式仅支持 MJPEG 或 YUY2")
+    return value
+
+
 def validate_update(data: dict) -> dict:
     """校验部分/完整配置更新，返回规范化后的字段字典。"""
     if not isinstance(data, dict):
@@ -132,11 +144,17 @@ def validate_update(data: dict) -> dict:
         "width": lambda v: _to_int(v, "图像宽度", 160, 4096),
         "height": lambda v: _to_int(v, "图像高度", 120, 4096),
         "fps": lambda v: _to_int(v, "帧率", 1, 120),
+        "capture_format": _capture_format,
+        "driver_fps": lambda v: _to_int(v, "驱动帧率", 0, 120),
         "auto_interval_ms": lambda v: _to_int(v, "自动采集间隔", 100, 60000),
         "min_pose_change_px": lambda v: _to_float(v, "姿态变化阈值", 0.0, 500.0),
         "max_sync_diff_ms": lambda v: _to_float(v, "左右帧最大时间差", 1.0, 1000.0),
         "fix_intrinsics": lambda v: _to_bool(v, "固定内参"),
         "use_k3": lambda v: _to_bool(v, "启用 k3 畸变项"),
+        "isp_enabled": lambda v: _to_bool(v, "ISP 增强"),
+        "isp_gamma": lambda v: _to_float(v, "暗部提亮", 1.0, 3.0),
+        "isp_contrast": lambda v: _to_int(v, "局部对比度", 0, 100),
+        "isp_denoise": lambda v: _to_bool(v, "降噪"),
         "rectify_alpha": lambda v: _to_float(v, "校正裁剪系数 alpha", 0.0, 1.0),
     }
     for key, value in data.items():

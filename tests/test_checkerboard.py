@@ -64,6 +64,31 @@ def test_detect_downscaled_large_image(rig, board):
     assert det.corners[:, 0].max() > 200  # 已映射回原图坐标
 
 
+def test_large_image_refines_corners_at_original_resolution(monkeypatch):
+    # 非整数缩放比例，检查角点映射和原图亚像素精修。
+    image = np.full((1080, 1920), 180, np.uint8)
+    pitch = 37
+    for y in range(ROWS + 1):
+        for x in range(COLS + 1):
+            i, j = 343 + pitch * y, 721 + pitch * x
+            image[i:i + pitch, j:j + pitch] = 255 * ((x + y) % 2)
+    sizes = []
+    refine = cv2.cornerSubPix
+
+    def record_size(gray, *args):
+        sizes.append(gray.shape)
+        return refine(gray, *args)
+
+    monkeypatch.setattr(cv2, "cornerSubPix", record_size)
+    det = detect_in_image(cv2.GaussianBlur(image, (5, 5), 1), COLS, ROWS)
+    assert det.ok
+    assert sizes[-1] == image.shape
+    expected = np.array([[720.5 + x * pitch, 342.5 + y * pitch]
+                         for y in range(1, ROWS + 1) for x in range(1, COLS + 1)])
+    actual = det.corners if det.corners[0, 0] < det.corners[-1, 0] else det.corners[::-1]
+    np.testing.assert_allclose(actual, expected, atol=0.1)
+
+
 def test_transform_indices_are_symmetries():
     base = np.arange(COLS * ROWS)
     for name in ("identity", "reverse", "flip_u", "flip_v"):
@@ -119,3 +144,16 @@ def test_render_board_scale_matches_full_resolution():
     mask_half = np.abs(half.astype(int) - half[0, 0].astype(int)).sum(axis=2) > 40
     overlap = (mask_full & mask_half).sum() / max(1, mask_full.sum())
     assert overlap > 0.85
+
+
+@pytest.mark.parametrize("pitch", [10, 13, 32])
+def test_corner_refinement_keeps_small_board_intersections_distinct(pitch):
+    cols, rows = 11, 8
+    cells = (np.indices((rows + 1, cols + 1)).sum(axis=0) % 2 * 200 + 25).astype(np.uint8)
+    board = np.repeat(np.repeat(cells, pitch, axis=0), pitch, axis=1)
+    image = np.pad(board, 40, constant_values=225)
+    image = cv2.GaussianBlur(image, (5, 5), 1.1)
+    det = detect_in_image(image, cols, rows)
+    assert det.ok and det.method == "cornerSubPix"
+    expected = object_points(cols, rows, pitch)[:, :2] + 40 + pitch - 0.5
+    assert min(np.max(np.abs(det.corners - points)) for points in (expected, expected[::-1])) < 0.5

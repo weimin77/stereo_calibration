@@ -1,4 +1,6 @@
+import io
 import json
+import zipfile
 
 import cv2
 import numpy as np
@@ -10,7 +12,9 @@ from app.calibration import (
     calibrate_stereo,
     export_json_text,
     export_opencv_yaml,
+    export_stereo_vision,
     load_result,
+    prepare_stereo_vision,
     rectify_preview,
     save_result,
 )
@@ -250,3 +254,58 @@ def test_rectify_geometry_alpha_range(sample_store):
     g1 = rectification_geometry(res, 1.0)
     assert g0["roi_left"][2] >= g1["roi_left"][2]  # alpha=1 保留更多视野，ROI 更大
     assert g0["alpha"] == 0.0 and g1["alpha"] == 1.0
+
+
+def test_stereo_vision_export_uses_opencv_matrices_in_metres(sample_store):
+    result = calibrate_stereo(sample_store.list(), sample_store, AppConfig())
+    original = json.dumps(result)
+    with zipfile.ZipFile(io.BytesIO(export_stereo_vision(result))) as bundle:
+        text = bundle.read("stereo.json").decode()
+    assert json.dumps(result) == original
+    fs = cv2.FileStorage(text, cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
+    try:
+        for name, key in (("M1", "K_left"), ("M2", "K_right"), ("D1", "D_left"), ("D2", "D_right"), ("R", "R")):
+            expected = np.asarray(result[key])
+            if name.startswith("D"):
+                expected = expected.reshape(1, -1)
+            np.testing.assert_allclose(fs.getNode(name).mat(), expected)
+        np.testing.assert_allclose(fs.getNode("T").mat() * 1000, result["T"])
+        projection = fs.getNode("P2").mat()
+        assert projection[0, 3] < 0
+        assert -projection[0, 3] / projection[0, 0] == pytest.approx(result["baseline_mm"] / 1000)
+        assert fs.getNode("Q").mat()[3, 2] == pytest.approx(1000 / result["baseline_mm"])
+    finally:
+        fs.release()
+    result["T"] = (-np.asarray(result["T"])).tolist()
+    with pytest.raises(CalibrationError, match="正视差"):
+        export_stereo_vision(result)
+
+
+def test_reverse_horizontal_imaging_geometry_and_vertical_guard():
+    rot = cv2.Rodrigues(np.array([0.015, 0.02, -0.01]))[0]
+    t = np.array([[41.], [-0.15], [1.45]])
+    result = {
+        "image_size": [640, 480], "rectify_alpha": 0.,
+        "K_left": [[450, 0, 305], [0, 452, 250], [0, 0, 1]],
+        "K_right": [[455, 0, 310], [0, 456, 242], [0, 0, 1]],
+        "D_left": [-0.32, 0.12, 0., 0., 0.], "D_right": [-0.29, 0.1, 0., 0., 0.],
+        "R": rot.tolist(), "T": t.tolist(),
+    }
+    original = json.dumps(result)
+    text, swapped = prepare_stereo_vision(result, allow_swap=True)
+    assert swapped and json.dumps(result) == original
+    fs = cv2.FileStorage(text, cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
+    try:
+        np.testing.assert_allclose(fs.getNode("R").mat(), rot.T)
+        np.testing.assert_allclose(fs.getNode("T").mat() * 1000, -rot.T @ t)
+        for index, side in [(1, "right"), (2, "left")]:
+            np.testing.assert_allclose(fs.getNode(f"M{index}").mat(), result[f"K_{side}"])
+            np.testing.assert_allclose(fs.getNode(f"D{index}").mat().ravel(), result[f"D_{side}"])
+        assert fs.getNode("P2").mat()[0, 3] < 0
+        assert fs.getNode("Q").mat()[3, 2] == pytest.approx(1000 / np.linalg.norm(t))
+    finally:
+        fs.release()
+    with pytest.raises(CalibrationError, match="水平正视差"):
+        prepare_stereo_vision({**result, "T": [0, 41, 0]}, allow_swap=True)
+    with pytest.raises(CalibrationError, match="基线"):
+        prepare_stereo_vision({**result, "T": [0, 0, 0]}, allow_swap=True)

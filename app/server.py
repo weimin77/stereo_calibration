@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi import Body, FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi import Body, FastAPI, File, Header, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .calibration import CalibrationError
+from .imaging import Imaging
+from .matcher_params import MODEL, SCHEMAS
 from .session import CalibrationSession, SessionError
 
 
@@ -30,17 +36,39 @@ def _resolve_static_dir() -> Path:
 STATIC_DIR = _resolve_static_dir()
 
 
+def _version_asset(match: re.Match[str]) -> str:
+    # 页面会重新加载，但浏览器可能仍缓存着更新前的脚本和样式。
+    content = (STATIC_DIR / match[1]).read_bytes()
+    version = hashlib.sha256(content).hexdigest()[:12]
+    return f"{match[0]}?v={version}"
+
+
 def create_app(session: CalibrationSession | None = None,
                data_dir: Path | str | None = None,
-               demo: bool = False) -> FastAPI:
+               demo: bool = False, auto_pair: bool = False) -> FastAPI:
     sess = session or CalibrationSession(root=data_dir, auto_connect_virtual=demo)
+
+    imaging = Imaging()
+    rgb_near_available = imaging.has_rgb_near()
+    sgbm_detail_available = imaging.has_sgbm_detail()
+    stereo_precision_available = imaging.has_precision()
+    census5_available = imaging.has_census5()
+    optional_status = {}
+    parameters = SCHEMAS.copy()
+    if MODEL is not None:
+        available = imaging.has_ffs()
+        optional_status[MODEL.name + "_available"] = available
+        parameters[MODEL.name] = {**SCHEMAS[MODEL.name], "available": available}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         sess.start()
         try:
+            if auto_pair:
+                await asyncio.to_thread(sess.connect_portable_pair)
             yield
         finally:
+            imaging.close()
             sess.shutdown()
 
     app = FastAPI(title="双目相机标定工作台", version="1.0.0", lifespan=lifespan)
@@ -58,11 +86,14 @@ def create_app(session: CalibrationSession | None = None,
     async def _calib_error(_request: Request, exc: CalibrationError):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
     @app.get("/")
-    async def index():
-        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    @app.get("/static/index.html", include_in_schema=False)
+    def index():
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = re.sub(r'/static/([\w.-]+\.(?:css|js))(?=")', _version_asset, html)
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     # ---- 设备与配置 ----
     @app.get("/api/devices")
@@ -80,37 +111,62 @@ def create_app(session: CalibrationSession | None = None,
         return {"config": sess.update_config(payload)}
 
     # ---- 相机 ----
+    @app.get("/api/cameras/modes")
+    def camera_modes(left: str, right: str):
+        return {"modes": sess.camera_modes(left, right)}
+
+    @app.get("/api/cameras/controls")
+    def camera_controls():
+        return JSONResponse(sess.camera_controls(), headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/cameras/controls")
+    def update_camera_controls(payload: dict):
+        return sess.camera_controls(payload)
+
     @app.post("/api/cameras/connect")
-    async def connect(payload: dict = Body(...)):
+    def connect(payload: dict = Body(...)):
         return sess.connect(payload)
 
+    @app.post("/api/cameras/browser-pair")
+    def browser_pair(left: bytes = File(), right: bytes = File(),
+                     delta_ms: float = Query(), x_camera_token: str = Header()):
+        sess.push_browser_pair(x_camera_token, left, right, delta_ms)
+        return Response(status_code=204)
+
     @app.post("/api/cameras/disconnect")
-    async def disconnect():
+    def disconnect():
         sess.disconnect_cameras()
         return sess.status()
 
     @app.get("/api/status")
     async def status():
-        return sess.status()
+        return {**sess.status(), "rgb_near_available": rgb_near_available,
+                "sgbm_detail_available": sgbm_detail_available,
+                "stereo_precision_available": stereo_precision_available,
+                "census5_available": census5_available, **optional_status}
 
-    # ---- WSL USB 转发 ----
-    @app.get("/api/usb_forward")
-    def usb_forward(refresh: bool = Query(default=False)):
-        return sess.usb_forward_status(refresh=refresh)
+    @app.get("/api/imaging/parameters")
+    async def imaging_parameters():
+        return parameters
 
-    @app.post("/api/usb_forward/attach")
-    def usb_forward_attach(payload: dict = Body(...)):
-        busid = payload.get("busid")
-        if not isinstance(busid, str) or not busid.strip():
-            raise SessionError("缺少 busid 参数", 400)
-        return sess.usb_forward_attach(busid.strip())
-
-    @app.post("/api/usb_forward/detach")
-    def usb_forward_detach(payload: dict = Body(...)):
-        busid = payload.get("busid")
-        if not isinstance(busid, str) or not busid.strip():
-            raise SessionError("缺少 busid 参数", 400)
-        return sess.usb_forward_detach(busid.strip())
+    @app.get("/api/imaging/frame")
+    def imaging_frame(sample_id: str | None = None,
+                      matcher: Literal[tuple(SCHEMAS)] = "stereo",
+                      width: int = Query(320, ge=160, le=640), previous: str | None = None,
+                      match_isp: bool | None = None, params: str | None = Query(None, max_length=4096)):
+        overrides = None
+        if params is not None:
+            try:
+                overrides = json.loads(params)
+            except (ValueError, RecursionError) as exc:
+                raise SessionError("匹配参数 JSON 格式无效") from exc
+            if not isinstance(overrides, dict):
+                raise SessionError("匹配参数必须是 JSON 对象")
+        frame = imaging.frame(sess, sample_id, matcher, width, previous, match_isp=match_isp, params=overrides)
+        if frame is None:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        data, headers = frame
+        return Response(data, media_type="application/octet-stream", headers=headers)
 
     @app.get("/api/stream/{side}")
     async def stream(side: str, request: Request):
@@ -118,19 +174,23 @@ def create_app(session: CalibrationSession | None = None,
             return JSONResponse({"detail": "side 必须是 left 或 right"}, status_code=400)
 
         async def gen():
+            previous = None
             while True:
                 if await request.is_disconnected():
                     break
                 if not sess._camera_active(side):
                     break
-                jpeg = sess.get_stream_jpeg(side)
-                if jpeg:
-                    yield (
-                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                        + str(len(jpeg)).encode()
-                        + b"\r\n\r\n" + jpeg + b"\r\n"
-                    )
-                await asyncio.sleep(0.04)
+                # CPU 编码在工作线程执行。缓存按相机帧序号更新，避免重复推送旧帧。
+                jpeg = await asyncio.to_thread(sess.get_stream_jpeg, side)
+                if jpeg is None or jpeg is previous:
+                    await asyncio.sleep(0.004)
+                    continue
+                previous = jpeg
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    + str(len(jpeg)).encode()
+                    + b"\r\n\r\n" + jpeg + b"\r\n"
+                )
 
         return StreamingResponse(
             gen(),
@@ -144,7 +204,7 @@ def create_app(session: CalibrationSession | None = None,
 
     # ---- 采集 ----
     @app.post("/api/capture")
-    async def capture():
+    def capture():
         return sess.capture()
 
     @app.post("/api/auto_capture")
@@ -167,10 +227,11 @@ def create_app(session: CalibrationSession | None = None,
         return sess.delete_sample(sample_id)
 
     @app.get("/api/samples/{sample_id}/image/{side}")
-    async def sample_image(sample_id: str, side: str, full: int = Query(0)):
-        data = sess.sample_image(sample_id, side, full=bool(full))
+    def sample_image(sample_id: str, side: str, full: int = Query(0), isp: bool = False,
+                     settings: str | None = None):
+        data = sess.sample_image(sample_id, side, full=bool(full), isp=isp)
         return Response(content=data, media_type="image/jpeg",
-                        headers={"Cache-Control": "private, max-age=3600"})
+                        headers={"Cache-Control": "no-store" if isp and not settings else "private, max-age=3600"})
 
     # ---- 标定 ----
     @app.post("/api/calibrate")

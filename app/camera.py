@@ -15,18 +15,10 @@ import cv2
 import numpy as np
 
 from .synthetic import BoardSpec, VirtualStereoRig
-from .usb_forward import (
-    UsbForwardError,
-    is_wsl,
-    run_powershell,
-    windows_devices,
-)
+from .config import data_root
+from .windows_devices import ffmpeg_path, is_wsl, run_powershell, windows_cameras
 
 VIRTUAL_PREFIX = "virtual:"
-VIRTUAL_DEVICES = [
-    {"id": "virtual:left", "label": "虚拟左相机（演示/测试）", "kind": "virtual"},
-    {"id": "virtual:right", "label": "虚拟右相机（演示/测试）", "kind": "virtual"},
-]
 
 
 @dataclass
@@ -145,7 +137,7 @@ def _indexed_devices(fallback_count: int = WINDOWS_FALLBACK_INDICES) -> list[dic
     ]
 
 
-def enumerate_devices(refresh: bool = False) -> tuple[list[dict], dict]:
+def enumerate_devices(refresh: bool = False, root: Path | None = None) -> tuple[list[dict], dict]:
     """枚举相机设备并给出环境诊断信息，返回 (设备列表, 诊断字典)。
 
     refresh=True 时强制重新枚举（跳过 Windows PnP 名称缓存）。
@@ -165,69 +157,26 @@ def enumerate_devices(refresh: bool = False) -> tuple[list[dict], dict]:
         "host_cameras": None,
         "hint": None,
     }
-    if sys.platform.startswith("linux"):
-        wsl = _is_wsl()
-        diag["is_wsl"] = wsl
-        devices = _linux_video_devices()
+    diag["is_wsl"] = sys.platform.startswith("linux") and _is_wsl()
+    portable = sys.platform == "win32" and getattr(sys, "frozen", False)
+    if portable or diag["is_wsl"]:
+        exe = ffmpeg_path(root or data_root())
+        direct = windows_cameras(exe)
+        devices = [{"id": key, "label": label, "kind": "dshow"}
+                   for key, (label, _) in direct.items()]
+        if not exe:
+            diag["hint"] = ("缺少相机采集组件，请重新完整解压程序。" if portable else
+                            "未找到 Windows FFmpeg，请检查数据目录中的 windows_ffmpeg.txt。")
+        elif len(devices) < 2:
+            diag["hint"] = "请确认 Windows 已识别两台相机，然后刷新设备。"
+        elif len(devices) > 2:
+            diag["hint"] = "检测到多台相机，请确认左右设备并检查预览。"
         diag["camera_count"] = len(devices)
-        if wsl:
-            # WSL 内通过 usbipd-win 转发 Windows 相机：未转发的相机类设备作为可选项，
-            # 连接时自动 bind/attach 并解析为 /dev/videoN
-            forwarded: list[str] = []
-            try:
-                win_devs = windows_devices(force=refresh)
-                diag["windows_usb_devices"] = [d.to_dict() for d in win_devs]
-                for d in win_devs:
-                    if not d.is_camera:
-                        continue
-                    if d.attached:
-                        # 已转发进 WSL 的相机已作为 /dev/videoN 节点列出，不再重复添加
-                        forwarded.append(f"{d.busid}({d.description})")
-                        continue
-                    devices.append({
-                        "id": f"usbip:{d.busid}",
-                        "label": f"{d.description} ({d.busid}，USB 转发)",
-                        "kind": "usbip",
-                    })
-                diag["usb_forward_ready"] = True
-            except UsbForwardError as exc:
-                diag["usb_forward_ready"] = False
-                diag["usb_forward_error"] = str(exc)
-            diag["forwarded_devices"] = forwarded
-            pending = [d for d in devices if d["kind"] == "usbip"]
-            if not diag["camera_count"] and pending:
-                names = "、".join(d["label"] for d in pending)
-                diag["hint"] = (
-                    f"WSL 中尚未接入相机，但检测到 Windows 主机相机：{names}。"
-                    "在左侧选择两个相机设备并点击“应用设置并连接”，"
-                    "程序会自动通过 USB/IP 转发（首次绑定需要管理员权限，会弹出 UAC 确认），"
-                    "或在“WSL USB 转发”列表中先转发。"
-                )
-            elif not devices:
-                err = diag.get("usb_forward_error")
-                if err:
-                    diag["hint"] = f"WSL 内未发现 /dev/video* 设备，且 USB 转发暂不可用：{err}"
-                else:
-                    host = _windows_camera_names(use_cache=not refresh)
-                    diag["host_cameras"] = host
-                    if host:
-                        diag["hint"] = (
-                            f"当前后端运行在 WSL 内，无法直接访问 Windows 主机的 USB 相机"
-                            f"（Windows 检测到 {len(host)} 个：{'、'.join(host)}）。"
-                            "请安装 usbipd-win 后通过 USB 转发接入，或在 Windows 上直接运行本程序"
-                            "（pip install -r requirements.txt 后执行 python run.py），再用浏览器打开 http://localhost:8000。"
-                        )
-                    else:
-                        diag["hint"] = (
-                            "当前后端运行在 WSL 内，未发现 /dev/video* 设备，也未检测到可转发的 Windows 相机。"
-                            "请确认相机已连接，或安装 usbipd-win 后通过 USB 转发接入。"
-                        )
-        else:
-            if not devices:
-                diag["hint"] = (
-                    "未发现 /dev/video* 设备。请确认相机已连接、内核已加载 uvcvideo 模块，"
-                    "且当前用户属于 video 组（可用 v4l2-ctl --list-devices 或 ls /dev/video* 检查）。"
-                )
+    elif sys.platform.startswith("linux"):
+        devices = _linux_video_devices()
+        if not devices:
+            diag["hint"] = "未发现 /dev/video* 设备，请检查相机连接与访问权限。"
+        diag["camera_count"] = len(devices)
     elif sys.platform == "win32":
         # DirectShow 按索引打开，OpenCV 未提供设备名枚举；列出候选索引 0~5，
         # PnP 名称只用于诊断展示（顺序与索引不保证一致）
@@ -249,12 +198,11 @@ def enumerate_devices(refresh: bool = False) -> tuple[list[dict], dict]:
         if sys.platform == "darwin":
             diag["hint"] = "macOS 需在“系统设置 → 隐私与安全性 → 相机”中授权终端或 Python 访问相机。"
     diag["candidate_count"] = len(devices)
-    devices.extend(dict(d) for d in VIRTUAL_DEVICES)
     return devices, diag
 
 
 def list_devices(refresh: bool = False) -> list[dict]:
-    """枚举可用相机设备。虚拟相机始终列出，便于无硬件时演示和测试。"""
+    """枚举可用的相机设备。"""
     return enumerate_devices(refresh=refresh)[0]
 
 
@@ -572,3 +520,30 @@ class VirtualCameraStream:
             "warning": None,
         })
         return st
+
+
+class BrowserCameraStream(CameraStream):
+    """由浏览器成对推送帧，不在服务器上打开设备。"""
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._set_state("connecting", None)
+
+    def is_active(self) -> bool:
+        return not self._stop.is_set()
+
+    def push(self, image: np.ndarray, timestamp: float) -> None:
+        with self._lock:
+            self._seq += 1
+            self._frame = Frame(image, timestamp, self._seq)
+            self._timestamps.append(timestamp)
+            self._height, self._width = image.shape[:2]
+            self._state = "connected"
+
+    def status(self) -> dict:
+        info = super().status()
+        info["kind"] = "browser"
+        if info["connected"] and info["frame_age_ms"] > 1000:
+            info.update(connected=False, state="reconnecting", fps=0.0,
+                        error="浏览器画面已中断，请切回采集页面或重新连接")
+        return info

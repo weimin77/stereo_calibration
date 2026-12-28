@@ -81,7 +81,9 @@ class SampleStore:
 
     def load_image(self, sample: dict, side: str) -> np.ndarray:
         path = self.image_path(sample, side)
-        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        # Python 负责打开文件，支持 Windows 中文解压目录。
+        data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+        img = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
         if img is None:
             raise FileNotFoundError(f"样本图像损坏或丢失: {path.name}")
         return img
@@ -177,7 +179,7 @@ class SampleStore:
         if thumb_path.is_file():
             return thumb_path.read_bytes()
         img = self.load_image(sample, side)
-        data = self._encode_thumb(img)
+        data = self.encode_thumb(img)
         try:
             thumb_path.write_bytes(data)
         except OSError:
@@ -195,7 +197,7 @@ class SampleStore:
         tmp.replace(path)
 
     @staticmethod
-    def _encode_thumb(image: np.ndarray) -> bytes:
+    def encode_thumb(image: np.ndarray) -> bytes:
         h, w = image.shape[:2]
         scale = min(1.0, THUMB_WIDTH / float(w))
         if scale < 1.0:
@@ -207,5 +209,5 @@ class SampleStore:
         return buf.tobytes()
 
     def _write_thumb(self, sid: str, side: str, image: np.ndarray) -> None:
-        data = self._encode_thumb(image)
+        data = self.encode_thumb(image)
         (self.thumb_dir / f"{sid}_{side}.jpg").write_bytes(data)

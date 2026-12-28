@@ -495,6 +495,80 @@ def export_json_text(result: dict) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+def stereo_vision_json(result: dict) -> str:
+    """外部调用者按采集顺序传图，禁止静默更改导出标定的左右顺序。"""
+    text, _ = prepare_stereo_vision(result, allow_swap=False)
+    return text
+
+
+def prepare_stereo_vision(result: dict, *, allow_swap: bool) -> tuple[str, bool]:
+    """返回米制标定及所需的输入交换标志。只在调用者能同时交换图像时允许换序。"""
+    size = tuple(result["image_size"])
+    alpha = float(result["rectify_alpha"])
+    matrices = {
+        "M1": np.asarray(result["K_left"], np.float64),
+        "D1": np.asarray(result["D_left"], np.float64).reshape(1, -1),
+        "M2": np.asarray(result["K_right"], np.float64),
+        "D2": np.asarray(result["D_right"], np.float64).reshape(1, -1),
+        "R": np.asarray(result["R"], np.float64),
+        "T": np.asarray(result["T"], np.float64).reshape(3, 1) / 1000.0,
+    }
+    def rectify():
+        # 用米制外参重算投影与反投影矩阵，避免沿用旧视图的 P2、Q。
+        return cv2.stereoRectify(
+            matrices["M1"], matrices["D1"], matrices["M2"], matrices["D2"],
+            size, matrices["R"], matrices["T"], flags=cv2.CALIB_ZERO_DISPARITY, alpha=alpha,
+        )
+
+    if not np.isfinite(matrices["T"]).all() or np.linalg.norm(matrices["T"]) <= 1e-9:
+        raise CalibrationError("双目标定基线无效，请检查标定结果")
+    r1, r2, p1, p2, q, _, _ = rectify()
+    swapped = allow_swap and float(p2[0, 3]) > 0
+    if swapped:
+        # X2 = R X1 + T 反向为 X1 = Rᵀ X2 - Rᵀ T。保持原始标定和设备选择不变。
+        matrices["M1"], matrices["M2"] = matrices["M2"], matrices["M1"]
+        matrices["D1"], matrices["D2"] = matrices["D2"], matrices["D1"]
+        matrices["R"] = matrices["R"].T.copy()
+        matrices["T"] = -matrices["R"] @ matrices["T"]
+        r1, r2, p1, p2, q, _, _ = rectify()
+    if not p2[0, 3] < 0:
+        raise CalibrationError("stereo_vision 需要水平正视差，请检查左右相机顺序及安装方向")
+    matrices.update(R1=r1, R2=r2, P1=p1, P2=p2, Q=q)
+    storage = cv2.FileStorage("stereo.json", cv2.FILE_STORAGE_WRITE | cv2.FILE_STORAGE_MEMORY
+                              | cv2.FILE_STORAGE_FORMAT_JSON)
+    storage.write("image_width", size[0])
+    storage.write("image_height", size[1])
+    storage.write("length_unit", "m")
+    for key, matrix in matrices.items():
+        storage.write(key, matrix)
+    return storage.releaseAndGetString(), swapped
+
+
+def export_stereo_vision(result: dict) -> bytes:
+    """导出 stereo_cli 配置及其相对路径引用的 OpenCV JSON 标定文件。"""
+    import io
+    import json
+    import zipfile
+
+    size = tuple(result["image_size"])
+    alpha = float(result["rectify_alpha"])
+    # SGBM 以 16 为步长，默认补边时搜索上限加 5 必须小于宽和高。
+    span = min(size[0] // 2, size[1] - 6) // 16 * 16
+    if span < 16:
+        raise CalibrationError("图像尺寸过小，无法生成 stereo_vision 视差搜索范围")
+    config = {
+        "calibration": {"stereo_yml": "stereo.json"},
+        "min_disparity": 0,
+        "num_disparities": span,
+        "rectify": {"enabled": True, "alpha": alpha, "crop_to_common_roi": False},
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("stereo.json", stereo_vision_json(result))
+        bundle.writestr("stereo_config.json", json.dumps(config, indent=2))
+    return buffer.getvalue()
+
+
 def export_opencv_yaml(result: dict, path: Path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

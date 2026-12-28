@@ -1,0 +1,509 @@
+diff --git a/include/sv_stereo.hpp b/include/sv_stereo.hpp
+index 7dac7bc..9c5bce3 100644
+--- a/include/sv_stereo.hpp
++++ b/include/sv_stereo.hpp
+@@ -51,4 +51,13 @@ bool stereo_compute(const Image& left, const Image& right, const std::vector<std
+                     int min_disparity, int num_disparities, const StereoParams& params, DisparityImage& disparity,
+                     Image& confidence, std::string* error);
+ 
++// Optional CPU dispatch for the high-precision workbench. Keep the original
++// stereo_compute ABI and defaults for callers with a single-thread budget.
++#if defined(__x86_64__) && defined(__GNUC__)
++#define SV_HAS_PRECISION_AVX2 1
++bool stereo_compute_precision(const Image& left, const Image& right, const std::vector<std::uint8_t>& valid_mask,
++                              int min_disparity, int num_disparities, const StereoParams& params,
++                              DisparityImage& disparity, Image& confidence, std::string* error);
++#endif
++
+ } // namespace sv
+diff --git a/src/detail/stereo/stereo.cpp b/src/detail/stereo/stereo.cpp
+index 6b3bf85..17f914b 100644
+--- a/src/detail/stereo/stereo.cpp
++++ b/src/detail/stereo/stereo.cpp
+@@ -5,6 +5,13 @@
+ #include <limits>
+ #include <stdexcept>
+ #include <type_traits>
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <future>
++#include <immintrin.h>
++#define ST_AVX2 1
++#else
++#define ST_AVX2 0
++#endif
+ #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+ #include <arm_neon.h>
+ // Also gates the #if blocks below, so it cannot become a constexpr constant.
+@@ -189,6 +196,78 @@ inline uint8x8_t gradient_cost8(const Features& a, size_t i, const Features& b,
+     return cost;
+ }
+ #endif
++#if ST_AVX2
++// Integer BT intervals are bytes. The three capped terms cannot exceed
++// 3 * 63, so all 16 lanes remain exact before widening to the row sums.
++__attribute__((target("avx2"))) inline __m128i bt16(const BTFeature& a, const uint8_t* b, int stride) {
++    const auto av = _mm_set1_epi8(a.v);
++    const auto bv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
++    const auto bl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + stride));
++    const auto bh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 2 * stride));
++    const auto x = _mm_max_epu8(_mm_subs_epu8(av, bh), _mm_subs_epu8(bl, av));
++    const auto y = _mm_max_epu8(_mm_subs_epu8(bv, _mm_set1_epi8(a.hi)), _mm_subs_epu8(_mm_set1_epi8(a.lo), bv));
++    return _mm_min_epu8(x, y);
++}
++__attribute__((target("avx2"))) int bt_costs(const Features& a, size_t i, const uint8_t* row, int w, int offset,
++                                             int clip, U16* dst, int j, int hi) {
++    const auto cap = _mm_set1_epi8(clip);
++    for (; j + 15 <= hi; j += 16) {
++        const uint8_t* b = row + (offset + j);
++        const auto grad = _mm_min_epu8(cap, bt16(a.grad[i], b, w));
++        const auto down = _mm_min_epu8(cap, bt16(a.diag_down[i], b + 3 * w, w));
++        const auto up = _mm_min_epu8(cap, bt16(a.diag_up[i], b + 6 * w, w));
++        const auto total = _mm_add_epi8(grad, _mm_add_epi8(down, up));
++        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j), _mm256_cvtepu8_epi16(total));
++    }
++    return j;
++}
++
++// Same guard cells, normalized recurrence and unsigned arithmetic as path_step.
++__attribute__((target("avx2"))) U16 path_step16(const U16* prev, U16 prev_min, const U16* c, U16* out, int D, int p1,
++                                                int p2, U16* sum) {
++    out[0] = out[D + 1] = INF;
++    const auto p = _mm256_set1_epi16(p1), cap = _mm256_set1_epi16(prev_min + p2);
++    const auto base = _mm256_set1_epi16(prev_min);
++    auto best = _mm256_set1_epi16(INF);
++    for (int j = 0; j < D; j += 16) {
++        const auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prev + j));
++        const auto mid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prev + j + 1));
++        const auto hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prev + j + 2));
++        const auto adj = _mm256_add_epi16(p, _mm256_min_epu16(lo, hi));
++        const auto v = _mm256_min_epu16(_mm256_min_epu16(mid, cap), adj);
++        const auto raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + j));
++        const auto value = _mm256_add_epi16(raw, _mm256_sub_epi16(v, base));
++        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + j + 1), value);
++        if (sum) {
++            const auto s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sum + j));
++            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sum + j), _mm256_add_epi16(s, value));
++        }
++        best = _mm256_min_epu16(best, value);
++    }
++    const auto m = _mm_min_epu16(_mm256_castsi256_si128(best), _mm256_extracti128_si256(best, 1));
++    return _mm_extract_epi16(_mm_minpos_epu16(m), 0);
++}
++
++__attribute__((target("avx2"))) int min_cost16(const U16* s, int begin, int end) {
++    auto lanes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + end - 15));
++    for (int j = begin; j + 15 < end; j += 16)
++        lanes = _mm256_min_epu16(lanes, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + j)));
++    const auto m = _mm_min_epu16(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256(lanes, 1));
++    return _mm_extract_epi16(_mm_minpos_epu16(m), 0);
++}
++__attribute__((target("avx2"))) int find_first16(const U16* s, int begin, int end, U16 cost) {
++    const auto key = _mm256_set1_epi16(cost);
++    while (begin + 15 <= end) {
++        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + begin));
++        const unsigned m = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, key));
++        if (m)
++            return begin + __builtin_ctz(m) / 2;
++        begin += 16;
++    }
++    return begin;
++}
++#endif
++
+ inline unsigned divide_box(unsigned v, int b) {
+     switch (b) {
+     case 3:
+@@ -265,8 +344,13 @@ void costs(const std::vector<T>& a, const std::vector<T>& b, int w, int h, int x
+ }
+ // Hirschmuller normalized recurrence. prev/out have guard disparities at
+ // indices 0,D+1.
+-U16 path_step(const U16* prev, U16 prev_min, const U16* c, U16* out, int D, int p1, int p2, bool neon,
++U16 path_step(const U16* prev, U16 prev_min, const U16* c, U16* out, int D, int p1, int p2, const Params& p,
+               U16* sum = nullptr) {
++#if ST_AVX2
++    if (p.precision && prev)
++        return path_step16(prev, prev_min, c, out, D, p1, p2, sum);
++#endif
++    const bool neon = p.neon;
+     out[0] = out[D + 1] = INF;
+     U16 m = INF;
+     int j = 0;
+@@ -320,6 +404,10 @@ void select(const U16* s, int lo, int hi, const Params& p, float& d, uint8_t& co
+     if (hi - lo < 2)
+         return;
+     auto range_min = [&](int a, int b) {
++#if ST_AVX2
++        if (p.precision && b - a >= 15)
++            return min_cost16(s, a, b);
++#endif
+         U16 m = 65535;
+         int j = a;
+ #if ST_NEON
+@@ -338,6 +426,10 @@ void select(const U16* s, int lo, int hi, const Params& p, float& d, uint8_t& co
+         return int(m);
+     };
+     int minimum = range_min(lo, hi), best = lo;
++#if ST_AVX2
++    if (p.precision)
++        best = find_first16(s, lo, hi, U16(minimum));
++#endif
+     while (s[best] != minimum)
+         ++best;
+     int second = std::min(range_min(lo, best - 2), range_min(best + 2, hi));
+@@ -415,6 +507,11 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+         vol.resize(n * D);
+     // three cross-row paths (up-left, up, up-right); fourth path is horizontal.
+     std::vector<U16> prev(3 * size_t(w) * K), curr(prev.size()), pm(3 * w), cm(3 * w), hp(K), hc(K), c(D), sum(D);
++#if ST_AVX2
++    // Layout once per row. Reverse target rows for left-to-right matching
++    // so increasing disparity always means contiguous forward loads.
++    std::vector<uint8_t> bt_row(p.precision ? 9 * w : 0);
++#endif
+     auto raw_cost = [&](int x, int y, U16* dst, int& lo, int& hi) {
+         size_t pos = size_t(y) * w + x;
+         if (p.bt_weight == 1 && !p.ad_weight && !p.census_weight) {
+@@ -434,6 +531,12 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+             std::fill(dst, dst + lo, BAD);
+             std::fill(dst + hi + 1, dst + D, BAD);
+             int j = lo;
++#if ST_AVX2
++            if (p.precision) {
++                const int base = (sign < 0 ? w - 1 - x : x) + p.min_disp;
++                j = bt_costs(fa, pos, bt_row.data(), w, base, p.gradient_clip, dst, lo, hi);
++            }
++#endif
+ #if ST_NEON
+             if (p.neon) {
+                 for (; j + 7 <= hi; j += 8) {
+@@ -510,6 +613,20 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+         if (tags[slot] >= 0)
+             update_vertical(old, true);
+         tags[slot] = y;
++#if ST_AVX2
++        if (p.precision) {
++            auto* channel = bt_row.data();
++            for (const auto* f : {&fb.grad, &fb.diag_down, &fb.diag_up}) {
++                for (int x = 0; x < w; ++x) {
++                    const auto& v = (*f)[y * w + (sign < 0 ? w - 1 - x : x)];
++                    channel[x] = v.v;
++                    channel[x + w] = v.lo;
++                    channel[x + 2 * w] = v.hi;
++                }
++                channel += 3 * w;
++            }
++        }
++#endif
+         for (int x = 0; x < w; x++) {
+             int lo, hi;
+             raw_cost(x, y, rawrow.data() + size_t(x) * D, lo, hi);
+@@ -587,6 +704,11 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+                         lo = std::max(0, mn - p.min_disp);
+                         hi = std::min(D - 1, mx - p.min_disp);
+                         int j = lo;
++#if ST_AVX2
++                        if (p.precision)
++                            for (; j <= hi; j++)
++                                c[j] = U16((vertical[size_t(x) * D + j] + 2) / 5);
++#endif
+ #if ST_NEON
+                         if (p.neon && p.box == 5)
+                             for (; j + 7 <= hi; j += 8) {
+@@ -608,7 +730,7 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+                     return penalty_lut[diff];
+                 };
+                 hm = path_step(xi ? hp.data() : nullptr, hm, c.data(), hc.data(), D, p.p1,
+-                               xi ? p2_for(size_t(y) * w + x - step) : p.p2, p.neon, sum.data());
++                               xi ? p2_for(size_t(y) * w + x - step) : p.p2, p, sum.data());
+                 hp.swap(hc);
+                 for (int k = 0; k < (paths >= 4 ? 3 : 0); k++) {
+                     int px = x + (k - 1) * step;
+@@ -617,7 +739,7 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+                     size_t pi = size_t(k) * w + (ok ? px : 0);
+                     U16* out = curr.data() + idx * K;
+                     cm[idx] = path_step(ok ? prev.data() + pi * K : nullptr, ok ? pm[pi] : 0, c.data(), out, D, p.p1,
+-                                        ok ? p2_for(size_t(y - step) * w + px) : p.p2, p.neon, sum.data());
++                                        ok ? p2_for(size_t(y - step) * w + px) : p.p2, p, sum.data());
+                 }
+                 if (paths == 8 && !pass) {
+                     std::copy(sum.begin(), sum.end(), vol.data() + pos * D);
+@@ -649,7 +771,7 @@ DirectionResult solve(const Image& ref, const Image& target, const std::vector<T
+                         int diff = std::abs(int(ref.pixels[pos]) - int(ref.pixels[size_t(y) * w + x + step]));
+                         penalty = penalty_lut[diff];
+                     }
+-                    m = path_step(xi ? hp.data() : nullptr, m, raw, hc.data(), D, p.p1, penalty, p.neon);
++                    m = path_step(xi ? hp.data() : nullptr, m, raw, hc.data(), D, p.p1, penalty, p);
+                     int j = 0;
+ #if ST_NEON
+                     if (p.neon)
+@@ -764,13 +886,82 @@ void photometric_check(DirectionResult& l, const Image& left, const Image& right
+         row(y + r + 1, 1);
+     }
+ }
++// Pixel neighborhoods use the unchanged input and write to separate rows.
++// Keep summation order within each pixel, including the float plane fit.
++template <class Body> void filter_rows(const Params& p, int first, int last, Body body) {
++#if ST_AVX2
++    if (p.precision && last - first >= 128) {
++        constexpr int workers = 6;
++        std::future<void> tasks[workers - 1];
++        const int step = (last - first + workers - 1) / workers;
++        for (auto& task : tasks) {
++            task = std::async(std::launch::async, [first, step, &body] {
++                for (int y = first; y < first + step; ++y)
++                    body(y);
++            });
++            first += step;
++        }
++        for (int y = first; y < last; ++y)
++            body(y);
++        for (auto& task : tasks)
++            task.get();
++        return;
++    }
++#else
++    (void)p;
++#endif
++    for (int y = first; y < last; ++y)
++        body(y);
++}
++
++#if ST_AVX2
++// Vectorize across centers instead of across neighbors. This retains the
++// exact floating-point weights and scalar summation order at each pixel.
++__attribute__((target("avx2"))) int smooth8(const DirectionResult& l, const Image& im, const Params& p, float* out,
++                                            int y) {
++    const int w = im.width, r = p.smooth_radius;
++    const auto gate = _mm256_set1_ps(p.smooth_gate);
++    const auto limit = _mm256_set1_epi32(p.smooth_guide + 1);
++    int x = r;
++    for (; x + 7 < w - r; x += 8) {
++        const int i = y * w + x;
++        const auto center = _mm256_loadu_ps(l.d.data() + i);
++        const auto gray = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(im.pixels.data() + i)));
++        auto sum = _mm256_setzero_ps(), weight = _mm256_setzero_ps();
++        auto count = _mm256_setzero_si256();
++        for (int dy = -r; dy <= r; ++dy) {
++            for (int dx = -r; dx <= r; ++dx) {
++                const int j = i + dy * w + dx;
++                const auto d = _mm256_loadu_ps(l.d.data() + j);
++                const auto g =
++                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(im.pixels.data() + j)));
++                const auto c =
++                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(l.conf.data() + j)));
++                const auto diff = _mm256_andnot_ps(_mm256_set1_ps(-0.f), _mm256_sub_ps(d, center));
++                const auto gray_ok = _mm256_cmpgt_epi32(limit, _mm256_abs_epi32(_mm256_sub_epi32(gray, g)));
++                const auto mask = _mm256_and_ps(_mm256_castsi256_ps(gray_ok), _mm256_cmp_ps(diff, gate, _CMP_LE_OQ));
++                const auto a = _mm256_add_ps(_mm256_set1_ps(1.f),
++                                             _mm256_mul_ps(_mm256_cvtepi32_ps(c), _mm256_set1_ps(1.f / 32.f)));
++                sum = _mm256_add_ps(sum, _mm256_and_ps(mask, _mm256_mul_ps(d, a)));
++                weight = _mm256_add_ps(weight, _mm256_and_ps(mask, a));
++                count = _mm256_sub_epi32(count, _mm256_castps_si256(mask));
++            }
++        }
++        const auto ok = _mm256_castsi256_ps(_mm256_cmpgt_epi32(count, _mm256_set1_epi32(4)));
++        const auto avg = _mm256_div_ps(sum, _mm256_max_ps(weight, _mm256_set1_ps(1.f)));
++        _mm256_storeu_ps(out + i, _mm256_blendv_ps(center, avg, ok));
++    }
++    return x;
++}
++#endif
++
+ void local_plane(DirectionResult& l, const Image& im, const Params& p) {
+     int w = im.width, h = im.height, r = p.plane_radius;
+     if (!r)
+         return;
+     auto out = l.d;
+     int step = r >= 4 ? 2 : 1;
+-    for (int y = r; y < h - r; y++)
++    filter_rows(p, r, h - r, [&](int y) {
+         for (int x = r; x < w - r; x++) {
+             size_t i = size_t(y) * w + x;
+             float center = l.d[i];
+@@ -817,6 +1008,7 @@ void local_plane(DirectionResult& l, const Image& im, const Params& p) {
+             if (updated >= p.min_disp && updated <= p.min_disp + p.num_disp - 1)
+                 out[i] = updated;
+         }
++    });
+     l.d.swap(out);
+ }
+ // Recover only LR-validated candidates discarded by photometric_check, never
+@@ -827,7 +1019,7 @@ void recover_seeds(DirectionResult& l, const DirectionResult& before, const Imag
+         return;
+     auto out = l.d;
+     auto conf = l.conf;
+-    for (int y = r; y < h - r; y++)
++    filter_rows(p, r, h - r, [&](int y) {
+         for (int x = r; x < w - r; x++) {
+             size_t i = size_t(y) * w + x;
+             float center = before.d[i];
+@@ -853,6 +1045,7 @@ void recover_seeds(DirectionResult& l, const DirectionResult& before, const Imag
+                 conf[i] = before.conf[i] / 2;
+             }
+         }
++    });
+     l.d.swap(out);
+     l.conf.swap(conf);
+ }
+@@ -862,6 +1055,10 @@ template <class T> Result run(const Image& left, const Image& right, const Param
+     out.width = w;
+     out.height = h;
+     out.workspace_estimate = estimate_workspace(w, h, p);
++#if ST_AVX2
++    if (p.precision)
++        out.workspace_estimate = 2 * out.workspace_estimate + 18ULL * w;
++#endif
+     out.neon_used = ST_NEON && p.neon;
+     auto t = Clock::now();
+     std::vector<uint8_t> ta, tb;
+@@ -873,14 +1070,33 @@ template <class T> Result run(const Image& left, const Image& right, const Param
+         ta.assign(left.pixels.size(), 0);
+         tb.assign(right.pixels.size(), 0);
+     }
++#if ST_AVX2
++    std::future<Features> right_features;
++    if (p.precision)
++        right_features = std::async(std::launch::async, [&] { return features(right, p); });
++    auto fa = features(left, p);
++    auto fb = right_features.valid() ? right_features.get() : features(right, p);
++#else
+     auto fa = features(left, p), fb = features(right, p);
++#endif
+     out.timing.census_ms = elapsed(t);
+     t = Clock::now();
++#if ST_AVX2
++    std::future<DirectionResult> reverse;
++    if (p.precision && p.lr_threshold >= 0)
++        reverse = std::async(std::launch::async, [&] { return solve(right, left, b, a, tb, fb, fa, 1, p); });
++#endif
+     auto l = solve(left, right, a, b, ta, fa, fb, -1, p);
+     out.timing.left_ms = elapsed(t);
+     if (p.lr_threshold >= 0) {
+         t = Clock::now();
++        // Since the reverse pass can overlap the forward pass, right_ms
++        // measures only the remaining wait in the optimized mode.
++#if ST_AVX2
++        auto r = reverse.valid() ? reverse.get() : solve(right, left, b, a, tb, fb, fa, 1, p);
++#else
+         auto r = solve(right, left, b, a, tb, fb, fa, 1, p);
++#endif
+         out.timing.right_ms = elapsed(t);
+         t = Clock::now();
+         for (int y = 0; y < h; y++)
+@@ -914,7 +1130,7 @@ template <class T> Result run(const Image& left, const Image& right, const Param
+     t = Clock::now();
+     if (p.median_filter) {
+         auto filtered = l.d;
+-        for (int y = 1; y < h - 1; y++)
++        filter_rows(p, 1, h - 1, [&](int y) {
+             for (int x = 1; x < w - 1; x++) {
+                 size_t i = size_t(y) * w + x;
+                 if (!std::isfinite(l.d[i]))
+@@ -932,13 +1148,19 @@ template <class T> Result run(const Image& left, const Image& right, const Param
+                     filtered[i] = v[n / 2];
+                 }
+             }
++        });
+         l.d.swap(filtered);
+     }
+     if (p.smooth_radius) {
+         auto filtered = l.d;
+         int rad = p.smooth_radius;
+-        for (int y = rad; y < h - rad; y++)
+-            for (int x = rad; x < w - rad; x++) {
++        filter_rows(p, rad, h - rad, [&](int y) {
++            int x = rad;
++#if ST_AVX2
++            if (p.precision)
++                x = smooth8(l, left, p, filtered.data(), y);
++#endif
++            for (; x < w - rad; x++) {
+                 size_t i = size_t(y) * w + x;
+                 float center = l.d[i];
+                 if (!std::isfinite(center))
+@@ -997,6 +1219,7 @@ template <class T> Result run(const Image& left, const Image& right, const Param
+                 if (count >= 5)
+                     filtered[i] = sum / weight;
+             }
++        });
+         l.d.swap(filtered);
+     }
+     if (p.min_confidence)
+@@ -1045,6 +1268,17 @@ Result match(const Image& l, const Image& r, const Params& p) {
+     if (uint64_t(m) > uint64_t(p.memory_limit_mib) * 1048576)
+         throw std::runtime_error("estimated workspace exceeds memory limit; reduce "
+                                  "D/resolution or use 4 paths");
++#if ST_AVX2
++    if (p.precision) {
++        // The specialized kernel uses 16 disparities per vector and 5x5 BT.
++        // Concurrent solves must also fit the caller's memory allowance.
++        Params q = p;
++        q.precision = p.num_disp % 16 == 0 && p.directional_bt && p.bt_weight == 1 && !p.census_weight &&
++                      !p.ad_weight && p.box == 5 && 2 * m + 18ULL * l.width <= uint64_t(p.memory_limit_mib) * 1048576 &&
++                      __builtin_cpu_supports("avx2");
++        return p.census == 5 ? run<uint32_t>(l, r, q) : run<uint64_t>(l, r, q);
++    }
++#endif
+     return p.census == 5 ? run<uint32_t>(l, r, p) : run<uint64_t>(l, r, p);
+ }
+ std::vector<float> depth_mm(const Result& r, const Calibration& c) {
+diff --git a/src/detail/stereo/stereo.hpp b/src/detail/stereo/stereo.hpp
+index 1d4bb26..8260205 100644
+--- a/src/detail/stereo/stereo.hpp
++++ b/src/detail/stereo/stereo.hpp
+@@ -34,6 +34,9 @@ struct Params {
+     bool subpixel = true, neon = true, photo_refine = false;
+     unsigned memory_limit_mib = 64; // workspace allocation guard, not RSS
+     bool directional_bt = false, equiangular_subpixel = false;
++#if defined(__x86_64__) && defined(__GNUC__)
++    bool precision = false;
++#endif
+ };
+ struct Timing {
+     double census_ms = 0, left_ms = 0, right_ms = 0, filter_ms = 0;
+diff --git a/src/sv_stereo.cpp b/src/sv_stereo.cpp
+index 09c77e8..c10ea46 100644
+--- a/src/sv_stereo.cpp
++++ b/src/sv_stereo.cpp
+@@ -10,9 +10,9 @@
+ 
+ namespace sv {
+ 
+-bool stereo_compute(const Image& left, const Image& right, const std::vector<std::uint8_t>& mask, int min_disparity,
++static bool compute(const Image& left, const Image& right, const std::vector<std::uint8_t>& mask, int min_disparity,
+                     int num_disparities, const StereoParams& params, DisparityImage& disparity, Image& confidence,
+-                    std::string* error) {
++                    std::string* error, bool precision) {
+     try {
+         if (!image_valid(left) || !image_valid(right) || left.width != right.width || left.height != right.height ||
+             (!mask.empty() && mask.size() != static_cast<std::size_t>(left.width) * left.height) ||
+@@ -23,6 +23,11 @@ bool stereo_compute(const Image& left, const Image& right, const std::vector<std
+         image_to_gray(left, lg);
+         image_to_gray(right, rg);
+         stereo::Params p;
++#ifdef SV_HAS_PRECISION_AVX2
++        p.precision = precision;
++#else
++        (void)precision;
++#endif
+         p.min_disp = min_disparity;
+         p.num_disp = num_disparities;
+         p.census = params.census;
+@@ -86,4 +91,18 @@ bool stereo_compute(const Image& left, const Image& right, const std::vector<std
+     }
+ }
+ 
++bool stereo_compute(const Image& left, const Image& right, const std::vector<std::uint8_t>& mask, int min_disparity,
++                    int num_disparities, const StereoParams& params, DisparityImage& disparity, Image& confidence,
++                    std::string* error) {
++    return compute(left, right, mask, min_disparity, num_disparities, params, disparity, confidence, error, false);
++}
++
++#ifdef SV_HAS_PRECISION_AVX2
++bool stereo_compute_precision(const Image& left, const Image& right, const std::vector<std::uint8_t>& mask,
++                              int min_disparity, int num_disparities, const StereoParams& params,
++                              DisparityImage& disparity, Image& confidence, std::string* error) {
++    return compute(left, right, mask, min_disparity, num_disparities, params, disparity, confidence, error, true);
++}
++#endif
++
+ } // namespace sv

@@ -190,3 +190,138 @@ def test_ready_event_set_after_successful_bind(tmp_path):
     finally:
         server.should_exit = True
         thread.join(10.0)
+
+
+def test_portable_windows_uses_only_bundled_capture_and_physical_cameras(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.camera import enumerate_devices
+    from app.imaging import library_path
+    from app import windows_devices
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setenv("STEREO_IMAGING_LIB", "external.dll")
+    assert library_path() == tmp_path / "stereo_imaging.dll"
+    missing, diag = enumerate_devices(root=tmp_path)
+    assert not missing and "解压" in diag["hint"]
+    exe = tmp_path / "ffmpeg.exe"
+    exe.touch()
+
+    def listing(args, **kwargs):
+        assert args[0] == str(exe)
+        return SimpleNamespace(stderr=(
+            b'"same" (video)\r\n Alternative name "@device_pnp_usb#camera#a"\r\n'
+            b'"software" (video)\r\n Alternative name "@device_sw_fake"\r\n'
+            b'"same" (video)\r\n Alternative name "@device_pnp_usb#camera#b"\r\n'
+        ))
+
+    monkeypatch.setattr(windows_devices.subprocess, "run", listing)
+    found, diag = enumerate_devices(root=tmp_path)
+    assert len(found) == diag["camera_count"] == 2
+    assert found[0]["id"] != found[1]["id"]
+    assert all(item["kind"] == "dshow" and "same" in item["label"] for item in found)
+
+
+def test_portable_pair_only_opens_known_or_unambiguous_devices(tmp_path, monkeypatch):
+    from app import session
+
+    sess = session.CalibrationSession(root=tmp_path)
+    left, right = "dshow:a", "dshow:b"
+    devices = {left: ("camera", "@device_pnp_usb#model#a")}
+    monkeypatch.setattr(session, "ffmpeg_path", lambda root: "ffmpeg.exe")
+    monkeypatch.setattr(session, "windows_cameras", lambda exe: devices)
+    modes = []
+    monkeypatch.setattr(session, "common_modes", lambda *args: modes)
+    calls = []
+    monkeypatch.setattr(sess, "connect", calls.append)
+    sess.connect_portable_pair()
+    devices[right] = ("camera", "@device_pnp_usb#different#b")
+    sess.connect_portable_pair()
+    devices[right] = ("camera", "@device_pnp_usb#model#b")
+    sess.connect_portable_pair()
+    modes.extend([{"format": "yuyv422", "size": "640x480"}, {"format": "mjpeg", "size": "800x600"}])
+    devices["dshow:third"] = ("other", "@device_pnp_usb#other#c")
+    sess.connect_portable_pair()
+    assert not calls
+    del devices["dshow:third"]
+    sess.connect_portable_pair()
+    assert calls.pop() == {"left_device": left, "right_device": right, "width": 800, "height": 600,
+                           "capture_format": "mjpeg", "driver_fps": 0}
+    sess.config_store.update({"left_device": right, "right_device": left})
+    sess.connect_portable_pair()
+    assert calls.pop() == {"left_device": right, "right_device": left}
+    del devices[right]
+    devices["dshow:replacement"] = ("camera", "@device_pnp_usb#model#c")
+    sess.connect_portable_pair()
+    assert not calls
+
+
+def test_portable_calibration_without_images_and_local_override(tmp_path, monkeypatch):
+    from app import session
+    from app.calibration import save_result
+    from app.imaging import Imaging
+
+    original = {"created_at": 1, "image_size": [1920, 1080], "T": [[41], [0], [0]],
+                "K_left": [], "R": [], "board": {"cols": 11, "rows": 8, "square_size_mm": 6},
+                "samples_used": ["s0012"]}
+    optimized = dict(original, T=[[40.9], [0], [0]])
+    preset = {"settings": {"width": 1920, "height": 1080, "board_cols": 11, "board_rows": 8,
+                           "square_size_mm": 6},
+              "result": original, "precision": {"result": optimized, "report": {"used": True}}}
+    monkeypatch.setattr(session, "bundled_rig", lambda: preset)
+    s = session.CalibrationSession(root=tmp_path)
+    assert s.get_config()["width"] == 1920
+    assert s.get_config()["left_device"] == "0"
+    assert not s.store.count() and not s.get_calibration()["stale"]
+    assert s.status()["bundled_calibration"]["reversed"]
+    loaded = s.get_calibration()["result"]
+    assert loaded["samples_used"] == original["samples_used"]
+    pair, report = Imaging()._precision_pair(s, None, (loaded, None))
+    assert pair[0] == optimized and report["used"]
+    s.update_config({"fps": 45})
+    save_result(dict(original, created_at=2, samples_used=[]), s.results_dir)
+    reopened = session.CalibrationSession(root=tmp_path)
+    assert reopened.get_config()["fps"] == 45
+    assert reopened.status()["bundled_calibration"] is None
+    assert reopened.get_calibration()["result"]["created_at"] == 2
+    assert reopened.bundled_precision is None
+
+
+def test_precalibrated_pair_uses_exact_resolution_and_verifies_order(tmp_path, monkeypatch):
+    from app import session
+
+    s = session.CalibrationSession(root=tmp_path)
+    s._calib["result"] = {"image_size": [1920, 1080], "bundled": True}
+    devices = {f"dshow:{key}": ("same", f"@device_pnp_usb#model#{key}") for key in ("a", "b")}
+    modes = [{"size": "640x480", "format": "mjpeg"}]
+    monkeypatch.setattr(session, "ffmpeg_path", lambda root: "ffmpeg.exe")
+    monkeypatch.setattr(session, "windows_cameras", lambda exe: devices)
+    monkeypatch.setattr(session, "common_modes", lambda *args: modes)
+    calls = []
+    monkeypatch.setattr(s, "connect", calls.append)
+    checked = []
+    monkeypatch.setattr(s, "_verify_portable_order", lambda *args: checked.append(args))
+    s.connect_portable_pair()
+    assert not calls
+    modes.append({"size": "1920x1080", "format": "mjpeg"})
+    s.connect_portable_pair()
+    assert (calls[0]["width"], calls[0]["height"]) == (1920, 1080)
+    assert checked[0][:2] == tuple(devices)
+
+
+def test_portable_order_check_handles_reversed_inputs_and_low_texture():
+    import numpy as np
+
+    from app.portable import check_capture_order
+
+    k = [[480., 0., 319.5], [0., 480., 239.5], [0., 0., 1.]]
+    result = {"K_left": k, "K_right": k, "R": np.eye(3), "T": [[40.], [0.], [0.]],
+              "D_left": [0.] * 5, "D_right": [0.] * 5, "rectify_alpha": 0, "image_size": [640, 480]}
+    first = np.random.default_rng(42).integers(256, size=(480, 640, 3), dtype=np.uint8)
+    second = np.zeros_like(first)
+    assert check_capture_order(result, first, second) is None
+    second[:, 36:] = first[:, :-36]
+    assert check_capture_order(result, first, second) == "direct"
+    assert check_capture_order(result, second, first) == "reverse"

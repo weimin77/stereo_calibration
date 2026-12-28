@@ -56,6 +56,21 @@ def _to_gray(image: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
+def _subpixel_radius(raw: np.ndarray, cols: int, rows: int) -> int:
+    """根据横纵相邻角点间距估计 cornerSubPix 的半窗口。"""
+    grid = raw.reshape(rows, cols, 2)
+    spacing = np.concatenate([
+        np.linalg.norm(np.diff(grid, axis=axis), axis=2).ravel()
+        for axis in (0, 1)
+    ])
+    # 取较小的典型格距，兼顾透视压缩的一侧，避免窗口覆盖相邻交点。
+    pitch = np.percentile(spacing, 10)
+    # 格距超过原窗口的半对角线时，保留大窗口的抗噪能力。
+    if pitch > 11 * np.sqrt(2):
+        return 11
+    return max(2, int(pitch / 2))
+
+
 def detect_checkerboard(gray: np.ndarray, cols: int, rows: int) -> Detection:
     """在灰度图上检测棋盘格内角点，返回亚像素角点（像素坐标）。"""
     t0 = time.perf_counter()
@@ -69,7 +84,8 @@ def detect_checkerboard(gray: np.ndarray, cols: int, rows: int) -> Detection:
     found, raw = cv2.findChessboardCorners(gray, pattern, flags)
     if found:
         raw = raw.astype(np.float32)
-        corners = cv2.cornerSubPix(gray, raw, (11, 11), (-1, -1), SUBPIX_CRITERIA).reshape(-1, 2)
+        radius = _subpixel_radius(raw, cols, rows)
+        corners = cv2.cornerSubPix(gray, raw, (radius, radius), (-1, -1), SUBPIX_CRITERIA).reshape(-1, 2)
         method = "cornerSubPix"
 
     if corners is None:
@@ -94,17 +110,25 @@ def detect_checkerboard(gray: np.ndarray, cols: int, rows: int) -> Detection:
 
 def detect_in_image(image: np.ndarray, cols: int, rows: int,
                     max_dim: int = MAX_DETECT_DIM) -> Detection:
-    """大分辨率图像先缩放检测，再把角点映射回原图坐标。"""
+    """缩图定位大图中的棋盘，再在原始灰度图上精修角点。"""
+    start = time.perf_counter()
     h, w = image.shape[:2]
-    scale = 1.0
-    detect_img = image
-    if max(h, w) > max_dim:
-        scale = max_dim / float(max(h, w))
-        detect_img = cv2.resize(image, (int(round(w * scale)), int(round(h * scale))),
-                                interpolation=cv2.INTER_AREA)
-    det = detect_in_gray(_to_gray(detect_img), cols, rows)
-    if det.ok and scale != 1.0:
-        det.corners = (det.corners / scale).astype(np.float32)
+    gray = _to_gray(image)
+    if max(h, w) <= max_dim:
+        return detect_in_gray(gray, cols, rows)
+    scale = max_dim / float(max(h, w))
+    size = (round(w * scale), round(h * scale))
+    det = detect_in_gray(cv2.resize(gray, size, interpolation=cv2.INTER_AREA), cols, rows)
+    if det.ok:
+        # 两个维度独立取整，按像素中心坐标反向映射。
+        ratio = np.array([w / size[0], h / size[1]], np.float32)
+        seed = (det.corners + 0.5) * ratio - 0.5
+        radius = _subpixel_radius(seed, cols, rows)
+        refined = cv2.cornerSubPix(gray, seed.copy(), (radius, radius), (-1, -1), SUBPIX_CRITERIA)
+        # 不接受弱纹理或反光导致的异常跳点。
+        valid = np.linalg.norm(refined - seed, axis=1) <= radius * 0.5
+        det.corners = np.where(valid[:, None], refined, seed)
+    det.elapsed_ms = (time.perf_counter() - start) * 1000
     return det
 
 
@@ -184,9 +208,8 @@ def annotate_frame(frame: np.ndarray, det: Detection, cols: int, rows: int,
         lines.append(extra)
     panel_w = min(w - 8, max(cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)[0][0] for t in lines) + 16)
     panel_h = 10 + len(lines) * 20
-    overlay = img.copy()
-    cv2.rectangle(overlay, (4, 4), (4 + panel_w, 4 + panel_h), (18, 22, 28), -1)
-    cv2.addWeighted(overlay, 0.72, img, 0.28, 0, img)
+    panel = img[4:5 + panel_h, 4:5 + panel_w]
+    cv2.addWeighted(np.full_like(panel, (18, 22, 28)), 0.72, panel, 0.28, 0, panel)
     cv2.rectangle(img, (4, 4), (4 + panel_w, 4 + panel_h), border, 1, cv2.LINE_AA)
     for idx, text in enumerate(lines):
         color = color_ok if idx == 0 and det.ok else (color_bad if idx == 0 else (225, 230, 235))

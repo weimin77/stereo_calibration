@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import webbrowser
+from pathlib import Path
 
 
 def _socket_family(host: str) -> int:
@@ -81,6 +82,7 @@ def main() -> None:
                         help="数据目录（样本、配置与标定结果），默认 ./data（打包版为 exe 同级 data 目录）")
     parser.add_argument("--demo", action="store_true", help="启动后自动连接虚拟双目相机（演示/测试）")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    parser.add_argument("--no-connect", action="store_true", help="免安装版启动时不自动连接双相机")
     parser.add_argument("--open-browser", action="store_true", help="启动后自动打开浏览器（源码运行默认不打开）")
     parser.add_argument("--list-devices", action="store_true", help="打印检测到的相机设备与环境诊断后退出")
     args = parser.parse_args()
@@ -88,7 +90,7 @@ def main() -> None:
     if args.list_devices:
         from app.camera import enumerate_devices
 
-        devices, diag = enumerate_devices(refresh=True)
+        devices, diag = enumerate_devices(refresh=True, root=Path(args.data_dir) if args.data_dir else None)
         print(json.dumps({"devices": devices, "diagnostics": diag}, ensure_ascii=False, indent=2))
         return
 
@@ -106,7 +108,10 @@ def main() -> None:
 
     from app.server import create_app
 
-    app = create_app(data_dir=args.data_dir, demo=args.demo)
+    app = create_app(data_dir=args.data_dir, demo=args.demo,
+                     auto_pair=frozen and not args.no_connect and not args.demo)
+    if frozen and app.state.session.status().get("bundled_calibration"):
+        url += "/#imaging"
 
     ready_event = threading.Event()
     server = _create_server(uvicorn, app, args.host, port, ready_event)

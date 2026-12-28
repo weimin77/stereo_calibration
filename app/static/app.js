@@ -7,10 +7,6 @@
   const state = {
     config: null,
     devices: [],
-    deviceDiagnostics: null,
-    usbForward: null,
-    usbForwardBusy: false,
-    ufShowAll: false,
     status: null,
     samples: { list: [], version: -1, count: 0 },
     calib: { data: null, loadedKey: null, fetching: false, starting: false },
@@ -88,123 +84,28 @@
   }
 
   function deviceLabel(id) {
-    const d = state.devices.find((x) => x.id === String(id));
-    if (d) return d.label;
-    if (String(id).startsWith("usbip:")) return `USB 转发 ${String(id).slice(6)}`;
-    return `设备 ${id}`;
-  }
-
-  async function loadUsbForward(refresh = false) {
-    try {
-      const data = await api(`/api/usb_forward${refresh ? "?refresh=1" : ""}`);
-      state.usbForward = data;
-      renderUsbForward();
-    } catch (err) {
-      state.usbForward = null;
-      renderUsbForward();
-    }
-  }
-
-  function usbStateBadge(dev) {
-    if (dev.attached) return ['attached', dev.video ? `已转发 /dev/video${dev.video}` : "已转发"];
-    if (dev.shared) return ["shared", "已共享"];
-    return ["off", "未共享"];
-  }
-
-  function renderUsbForward() {
-    const panel = $("usb-forward");
-    const data = state.usbForward;
-    if (!data || !data.is_wsl) {
-      panel.classList.add("hidden");
-      return;
-    }
-    panel.classList.remove("hidden");
-    const hint = data.error || data.instructions ||
-      "将 Windows 主机上的 USB 相机转发进 WSL：首次绑定需管理员权限（弹出 UAC 请点“是”）。转发后在左侧设备下拉选择对应相机，或直接选择带“USB 转发”的设备后点击“应用设置并连接”。";
-    $("uf-hint").textContent = hint;
-    const all = data.devices || [];
-    const cameras = all.filter((d) => d.is_camera);
-    const showAll = state.ufShowAll;
-    const list = $("uf-list");
-    list.innerHTML = "";
-    if (!data.available) {
-      $("uf-more-wrap").classList.add("hidden");
-      return;
-    }
-    $("uf-more-wrap").classList.remove("hidden");
-    $("uf-show-all").checked = showAll;
-    const visible = showAll ? all : cameras;
-    if (!visible.length) {
-      const empty = document.createElement("div");
-      empty.className = "hint";
-      empty.textContent = showAll ? "未发现 Windows USB 设备" : "未发现相机类 USB 设备，可勾选下方“显示全部 USB 设备”手动选择";
-      list.appendChild(empty);
-    }
-    for (const dev of visible) {
-      const item = document.createElement("div");
-      item.className = "uf-item";
-      const info = document.createElement("div");
-      info.className = "uf-info";
-      const name = document.createElement("div");
-      name.className = "uf-name";
-      name.textContent = dev.description || `USB ${dev.busid}`;
-      const sub = document.createElement("div");
-      sub.className = "uf-sub";
-      const mapped = dev.video !== null && dev.video !== undefined ? ` → /dev/video${dev.video}` : "";
-      sub.textContent = `${dev.busid} · ${dev.vidpid}${mapped}`;
-      info.appendChild(name);
-      info.appendChild(sub);
-      item.appendChild(info);
-      const [cls, text] = usbStateBadge(dev);
-      const badge = document.createElement("span");
-      badge.className = `uf-state ${cls}`;
-      badge.textContent = text;
-      item.appendChild(badge);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `btn tiny ${dev.attached ? "ghost" : ""}`;
-      btn.textContent = dev.attached ? "归还 Windows" : "转发到 WSL";
-      btn.disabled = state.usbForwardBusy;
-      btn.addEventListener("click", () => toggleUsbForward(dev));
-      item.appendChild(btn);
-      list.appendChild(item);
-    }
-  }
-
-  async function toggleUsbForward(dev) {
-    if (state.usbForwardBusy) return;
-    state.usbForwardBusy = true;
-    renderUsbForward();
-    const action = dev.attached ? "detach" : "attach";
-    try {
-      await api(`/api/usb_forward/${action}`, { method: "POST", body: { busid: dev.busid } });
-      toast(dev.attached ? `已将 ${dev.description || dev.busid} 归还 Windows` : `已将 ${dev.description || dev.busid} 转发到 WSL`, "success");
-    } catch (err) {
-      toast(err.message, "error", 5000);
-    } finally {
-      state.usbForwardBusy = false;
-      await loadUsbForward(true);
-      await loadDevices();
-      pollStatus();
-    }
+    return state.devices.find(d => d.id === String(id))?.label || "";
   }
 
   // ------------------------------------------------------------------
   // 配置与设备
   // ------------------------------------------------------------------
-  const RESOLUTION_PRESETS = ["640x480", "800x600", "1280x720", "1920x1080"];
+  const hardware = window.cameraHardware(api);
 
   function syncResolutionPreset() {
     const w = Number($("cfg-width").value);
     const h = Number($("cfg-height").value);
     const key = `${w}x${h}`;
-    $("cfg-resolution").value = RESOLUTION_PRESETS.includes(key) ? key : "custom";
+    const presets = $("cfg-resolution");
+    presets.value = [...presets.options].some(o => o.value === key) ? key : "custom";
+    hardware.updateRates();
   }
 
   function renderConfigForm(cfg) {
     $("cfg-width").value = cfg.width;
     $("cfg-height").value = cfg.height;
     $("cfg-fps").value = cfg.fps;
+    hardware.config(cfg);
     $("cfg-board-cols").value = cfg.board_cols;
     $("cfg-board-rows").value = cfg.board_rows;
     $("cfg-square").value = cfg.square_size_mm;
@@ -212,64 +113,81 @@
     $("cfg-fix-intrinsics").checked = !!cfg.fix_intrinsics;
     $("cfg-use-k3").checked = !!cfg.use_k3;
     syncResolutionPreset();
+    renderIsp(cfg);
   }
 
-  function renderDeviceSelects() {
-    const cfg = state.config || {};
-    const st = state.status || {};
-    for (const side of ["left", "right"]) {
-      const sel = $(`cfg-${side}-device`);
-      let current = cfg[`${side}_device`] !== undefined ? String(cfg[`${side}_device`]) : sel.value;
-      // 已选 usbip 设备连接后会解析为 /dev/videoN 节点，此时下拉框跟随显示节点
-      const cam = st.cameras ? st.cameras[side] : null;
-      if (current.startsWith("usbip:") && cam && cam.device !== undefined && String(cam.device) !== current) {
-        const nodeId = String(cam.device);
-        if (state.devices.some((d) => d.id === nodeId)) current = nodeId;
-      }
-      const list = [...state.devices];
-      if (current && !list.some((d) => d.id === current)) {
-        const isUsbip = current.startsWith("usbip:");
-        list.push({
-          id: current,
-          label: isUsbip
-            ? `USB 转发 ${current.slice(6)}（连接时自动识别 /dev/video）`
-            : `设备 ${current}（未在列表中发现）`,
-          kind: isUsbip ? "usbip" : "usb",
-        });
-      }
-      sel.innerHTML = "";
-      for (const d of list) {
-        const opt = document.createElement("option");
-        opt.value = d.id;
-        opt.textContent = d.label;
-        sel.appendChild(opt);
-      }
-      if (current && list.some((d) => d.id === current)) sel.value = current;
-      // 下拉框实际选中的值同步回配置，避免后续连接仍提交旧的 usbip 占位项
-      if (current && current !== String(cfg[`${side}_device`])) cfg[`${side}_device`] = current;
+  function ispKey(cfg) {
+    return cfg.isp_enabled ? [cfg.isp_gamma, cfg.isp_contrast, +cfg.isp_denoise].join("-") : "off";
+  }
+
+  let ispPending = Promise.resolve();
+  let ispSaving = 0;
+  function updateIspLabels() {
+    $("isp-gamma-value").value = Number($("isp-gamma").value).toFixed(1);
+    $("isp-contrast-value").value = $("isp-contrast").value + "%";
+    for (const id of ["isp-gamma", "isp-contrast", "isp-denoise"]) {
+      $(id).disabled = !$("isp-enabled").checked;
     }
   }
 
-  function renderDeviceHint() {
-    const el = $("device-hint");
-    const hint = state.deviceDiagnostics && state.deviceDiagnostics.hint;
-    if (hint) {
-      el.textContent = hint;
-      el.classList.remove("hidden");
-    } else {
-      el.textContent = "";
-      el.classList.add("hidden");
+  function renderIsp(cfg) {
+    $("isp-enabled").checked = cfg.isp_enabled;
+    $("isp-denoise").checked = cfg.isp_denoise;
+    $("isp-gamma").value = cfg.isp_gamma;
+    $("isp-contrast").value = cfg.isp_contrast;
+    updateIspLabels();
+  }
+
+  function saveIsp() {
+    const body = {
+      isp_enabled: $("isp-enabled").checked,
+      isp_gamma: Number($("isp-gamma").value),
+      isp_contrast: Number($("isp-contrast").value),
+      isp_denoise: $("isp-denoise").checked,
+    };
+    ispSaving++;
+    ispPending = ispPending.then(async () => {
+      try {
+        const data = await api("/api/config", {method: "PUT", body});
+        state.config = data.config;
+        if (ispSaving === 1) renderSamples();
+      } catch (err) {
+        toast(err.message, "error");
+        if (ispSaving === 1) renderIsp(state.config);
+      } finally {
+        ispSaving--;
+      }
+    });
+  }
+
+  function renderDeviceSelects(diagnostics) {
+    const left = $("cfg-left-device");
+    const right = $("cfg-right-device");
+    const ids = state.devices.map(d => d.id);
+    const selected = [left, right].map((sel, i) => {
+      const saved = state.config?.[i === 0 ? "left_device" : "right_device"];
+      return [sel.value, saved].find(id => ids.includes(id));
+    });
+    if (selected[0] === selected[1]) selected[1] = undefined;
+    for (const [i, sel] of [left, right].entries()) {
+      selected[i] ??= ids.find(id => id !== selected[1 - i]);
+      sel.replaceChildren(...state.devices.map(d => new Option(d.label, d.id)));
+      sel.value = selected[i] || "";
     }
+    const hint = $("device-hint");
+    hint.textContent = diagnostics?.hint || (ids.length < 2 ? "请接入两台相机后刷新设备。" : "");
+    hint.classList.toggle("hidden", !hint.textContent);
+    hardware.loadModes();
   }
 
   async function loadDevices(showToast = false) {
     try {
       const query = showToast ? "?refresh=1" : "";
       const data = await api(`/api/devices${query}`);
-      state.devices = data.devices || [];
-      state.deviceDiagnostics = data.diagnostics || null;
-      renderDeviceSelects();
-      renderDeviceHint();
+      state.devices = (data.devices || []).filter(d =>
+        d.kind === "dshow" || (!data.diagnostics?.is_wsl && d.kind === "usb")
+      );
+      renderDeviceSelects(data.diagnostics);
       if (showToast) toast(`已刷新设备列表（${state.devices.length} 项）`, "success");
     } catch (err) {
       toast(err.message, "error");
@@ -288,6 +206,7 @@
       width: num("cfg-width", "宽度"),
       height: num("cfg-height", "高度"),
       fps: num("cfg-fps", "帧率"),
+      ...hardware.captureSettings(),
       board_cols: num("cfg-board-cols", "内角点列数"),
       board_rows: num("cfg-board-rows", "内角点行数"),
       square_size_mm: num("cfg-square", "方格边长"),
@@ -318,12 +237,7 @@
     const upper = side === "left" ? "L" : "R";
 
     const camName = $(`${side}-cam-name`);
-    const configured = st.config ? String(st.config[`${side}_device`] || "") : "";
-    if (configured.startsWith("usbip:")) {
-      camName.textContent = `USB 转发 ${configured.slice(6)} → /dev/video${cam.device}`;
-    } else {
-      camName.textContent = cam.device !== undefined ? `${deviceLabel(cam.device)}` : "";
-    }
+    camName.textContent = deviceLabel(cam.device);
 
     const badge = $(`${side}-badge`);
     badge.classList.remove("ok", "warn", "off");
@@ -362,7 +276,8 @@
       }
     }
 
-    const wantStream = ["connected", "connecting", "reconnecting"].includes(cam.state);
+    const wantStream = !document.hidden && location.hash !== "#imaging" &&
+      ["connected", "connecting", "reconnecting"].includes(cam.state);
     const img = $(`${side}-stream`);
     if (wantStream && !state.streams[side]) {
       state.streams[side] = true;
@@ -374,6 +289,8 @@
 
     $(`${side}-res`).textContent = cam.connected ? `${cam.width}×${cam.height}` : "—";
     $(`${side}-fps`).textContent = cam.connected ? `${Number(cam.fps).toFixed(1)} fps` : "—";
+    $(`${side}-preview-fps`).textContent = wantStream && cam.connected && cam.preview_fps != null
+      ? `${Number(cam.preview_fps).toFixed(1)} fps` : "—";
     if (det.ok && det.corners) {
       $(`${side}-corners`).textContent = `${det.corners}/${det.expected}`;
       $(`${side}-time`).textContent = `${fmt(det.elapsed_ms, 1)} ms`;
@@ -429,7 +346,16 @@
 
   function applyStatus(st) {
     state.status = st;
-    if (st.config) state.config = st.config;
+    hardware.status(st.cameras);
+    window.imagingView.status(st);
+    if (st.config) {
+      if (!ispSaving && (!state.config || ispKey(st.config) !== ispKey(state.config))) {
+        renderIsp(st.config);
+        state.config = st.config;
+        renderSamples();
+      }
+      state.config = st.config;
+    }
 
     const camChip = (side) => {
       const cam = st.cameras[side] || {};
@@ -456,6 +382,16 @@
     const calibChipText = $("chip-calib-text");
     calibChip.classList.remove("ok", "warn", "bad");
     const cstate = st.calibration.state;
+    const preset = st.bundled_calibration;
+    const hint = $("pair-hint");
+    if (preset && !st.calibration.stale) {
+      const size = preset.image_size.join("×");
+      const order = preset.order_checked ? "已按图像核对采集顺序。" :
+        `请核对采集顺序，左预览应对应从相机背面看过去的${preset.reversed ? "右" : "左"}侧镜头。`;
+      hint.textContent = `内置标定适用于原相机组件，采集分辨率 ${size}。${order}`;
+    } else {
+      hint.textContent = "请选择两台不同的相机，连接后遮住一侧镜头核对左右顺序。";
+    }
     if (cstate === "running") {
       calibChip.classList.add("warn");
       calibChipText.textContent = "标定中…";
@@ -465,7 +401,7 @@
         calibChipText.textContent = "结果已过期";
       } else {
         calibChip.classList.add("ok");
-        calibChipText.textContent = "已完成";
+        calibChipText.textContent = preset ? "内置标定" : "已完成";
       }
     } else if (cstate === "error") {
       calibChip.classList.add("bad");
@@ -587,6 +523,7 @@
   // 操作
   // ------------------------------------------------------------------
   async function connectCameras() {
+    if ($("btn-connect").dataset.busy) return;
     let payload;
     try {
       payload = collectCameraConfig();
@@ -597,18 +534,28 @@
     const btn = $("btn-connect");
     btn.dataset.busy = "1";
     btn.disabled = true;
-    btn.textContent = "正在连接…";
+    btn.textContent = payload.capture_format === "yuyv422" ? "正在验证双路 YUY2…" : "正在连接…";
+    $("btn-disconnect").disabled = true;
     try {
       const st = await api("/api/cameras/connect", { method: "POST", body: payload });
-      await loadDevices();
-      if (state.usbForward) await loadUsbForward(true);
       resetStreams();
+      window.imagingView.live();
       applyStatus(st);
-      toast("已发送连接请求，正在打开相机…", "success");
+      toast(st.both_connected ? "双目相机已连接" : "已发送连接请求，正在打开相机…", "success");
       pollStatus();
     } catch (err) {
-      toast(err.message, "error");
+      toast(err.message, "error", 6000);
+      if (payload.capture_format === "yuyv422" && state.config) {
+        resetStreams();
+        renderConfigForm(state.config);
+        for (const side of ["left", "right"]) {
+          const device = state.config[side + "_device"];
+          if (state.devices.some(d => d.id === device)) $("cfg-" + side + "-device").value = device;
+        }
+        hardware.loadModes();
+      }
     } finally {
+      $("btn-disconnect").disabled = false;
       delete btn.dataset.busy;
       btn.disabled = false;
       if (state.status) applyStatus(state.status);
@@ -655,6 +602,7 @@
         version: data.version,
         count: data.count,
       };
+      window.imagingView.samples(state.samples.list);
       renderSamples();
     } catch (err) {
       toast(err.message, "error");
@@ -671,13 +619,14 @@
     for (const s of [...list].reverse()) {
       const card = document.createElement("div");
       card.className = "sample-card";
-      card.title = "点击查看原始图像";
+      card.title = "点击查看大图";
+      const query = `?isp=1&settings=${ispKey(cfg)}&created=${s.created_at}`;
       const mismatch = Number(s.board_cols) !== Number(cfg.board_cols)
         || Number(s.board_rows) !== Number(cfg.board_rows);
       card.innerHTML = `
         <div class="sample-thumbs">
-          <img loading="lazy" src="/api/samples/${encodeURIComponent(s.id)}/image/left" alt="${s.id} 左图">
-          <img loading="lazy" src="/api/samples/${encodeURIComponent(s.id)}/image/right" alt="${s.id} 右图">
+          <img loading="lazy" src="/api/samples/${encodeURIComponent(s.id)}/image/left${query}" alt="${s.id} 左图">
+          <img loading="lazy" src="/api/samples/${encodeURIComponent(s.id)}/image/right${query}" alt="${s.id} 右图">
         </div>
         ${mismatch ? '<span class="sample-warn-tag">棋盘格配置不同</span>' : ""}
         <button class="sample-del" title="删除该样本">×</button>
@@ -719,8 +668,8 @@
 
   function openLightbox(sample) {
     $("lightbox-title").textContent = `样本 ${sample.id} · ${sample.created_str || ""} · ${sample.width}×${sample.height}`;
-    $("lightbox-left").src = `/api/samples/${encodeURIComponent(sample.id)}/image/left?full=1`;
-    $("lightbox-right").src = `/api/samples/${encodeURIComponent(sample.id)}/image/right?full=1`;
+    $("lightbox-left").src = `/api/samples/${encodeURIComponent(sample.id)}/image/left?full=1&isp=1&settings=${ispKey(state.config)}&created=${sample.created_at}`;
+    $("lightbox-right").src = `/api/samples/${encodeURIComponent(sample.id)}/image/right?full=1&isp=1&settings=${ispKey(state.config)}&created=${sample.created_at}`;
     $("lightbox").classList.remove("hidden");
     document.body.style.overflow = "hidden";
   }
@@ -802,13 +751,48 @@
     el.classList.add(value <= goodMax ? "good" : value <= warnMax ? "warn" : "bad");
   }
 
+  function renderCalibrationWarnings(r) {
+    const box = $("calib-warnings");
+    box.replaceChildren();
+    const warnings = r.warnings || [];
+    const tx = r.T?.[0]?.[0], disparity = r.epipolar?.mean_disparity_px;
+    // 与成像页的正视差换序条件一致。仅合并两条已知的方向提示，保留其他异常。
+    const reversed = tx > 0 && disparity < 0 && r.P2?.[0]?.[3] > 0 &&
+      r.P2?.[1]?.[3] === 0 && r.baseline_mm > 0;
+    const orderWarnings = reversed ? warnings.filter(w =>
+      w.startsWith("平移向量 T 的 X 分量为正") || w.startsWith("校正后平均视差非正")) : [];
+    if (orderWarnings.length) {
+      const details = document.createElement("details");
+      details.className = "order-note";
+      const summary = document.createElement("summary");
+      summary.textContent = "双目成像会自动对调左右图像进行匹配。请保持标定时的相机顺序，无需为此重拍。";
+      details.appendChild(summary);
+      const metrics = document.createElement("div");
+      metrics.textContent = `原始顺序下 Tx = ${fmt(tx, 2)} mm，平均视差 ${fmt(disparity, 2)} px。换序仅用于工作台成像，原图和标定文件保留采集顺序。`;
+      details.appendChild(metrics);
+      for (const w of orderWarnings) {
+        const item = document.createElement("div");
+        item.textContent = w;
+        details.appendChild(item);
+      }
+      box.appendChild(details);
+    }
+    for (const w of warnings) {
+      if (orderWarnings.includes(w)) continue;
+      const item = document.createElement("div");
+      item.className = "warn-item";
+      item.textContent = w;
+      box.appendChild(item);
+    }
+  }
+
   function renderCalibrationResult(r) {
     $("val-rms-left").textContent = fmt(r.rms_mono_left, 3);
     $("val-rms-right").textContent = fmt(r.rms_mono_right, 3);
     $("val-rms-stereo").textContent = fmt(r.rms_stereo, 3);
     $("val-baseline").textContent = fmt(r.baseline_mm, 2);
     $("val-samples").textContent = `${r.num_samples_used}`;
-    $("val-samples-total").textContent = `共 ${r.num_samples_total} 对`;
+    $("val-samples-total").textContent = `共 ${r.num_samples_total} 对 · ${r.image_size.join("×")}`;
     const epi = r.epipolar || {};
     $("val-epipolar").textContent = fmt(epi.after_mean_px, 3);
 
@@ -820,15 +804,7 @@
     metrics[4].classList.remove("good", "warn", "bad");
     metrics[4].classList.add(r.num_samples_used >= 10 ? "good" : "warn");
 
-    // 警告
-    const warnBox = $("calib-warnings");
-    warnBox.innerHTML = "";
-    for (const w of r.warnings || []) {
-      const div = document.createElement("div");
-      div.className = "warn-item";
-      div.textContent = w;
-      warnBox.appendChild(div);
-    }
+    renderCalibrationWarnings(r);
 
     // 未参与标定的样本
     const skipped = r.skipped || [];
@@ -910,7 +886,8 @@
     select.innerHTML = "";
     const existing = new Set(state.samples.list.map((s) => s.id));
     const candidates = (r.samples_used || []).filter((id) => existing.has(id));
-    const options = candidates.length ? candidates : (r.samples_used || []);
+    const options = r.bundled ? [] : (candidates.length ? candidates : (r.samples_used || []));
+    select.closest(".result-block").classList.toggle("hidden", !!r.bundled);
     for (const id of options) {
       const opt = document.createElement("option");
       opt.value = id;
@@ -1027,24 +1004,19 @@
   // 事件绑定
   // ------------------------------------------------------------------
   function bindEvents() {
-    $("btn-refresh-devices").addEventListener("click", () => {
-      loadDevices(true);
-      loadUsbForward(true);
-    });
-    $("btn-uf-refresh").addEventListener("click", () => {
-      loadUsbForward(true);
-      loadDevices(true);
-    });
-    $("uf-show-all").addEventListener("change", (e) => {
-      state.ufShowAll = !!e.target.checked;
-      renderUsbForward();
-    });
+    for (const id of ["cfg-left-device", "cfg-right-device"]) {
+      $(id).addEventListener("change", hardware.loadModes);
+    }
+    $("isp-controls").addEventListener("input", updateIspLabels);
+    $("isp-controls").addEventListener("change", saveIsp);
+    $("btn-refresh-devices").addEventListener("click", () => loadDevices(true));
     $("btn-connect").addEventListener("click", connectCameras);
     $("btn-disconnect").addEventListener("click", disconnectCameras);
     $("btn-capture").addEventListener("click", captureImage);
     $("btn-clear-samples").addEventListener("click", clearSamples);
     $("btn-calibrate").addEventListener("click", startCalibration);
     $("btn-export-json").addEventListener("click", () => downloadExport("json"));
+    $("btn-export-sv").addEventListener("click", () => downloadExport("stereo_vision"));
     $("btn-export-yaml").addEventListener("click", () => downloadExport("yaml"));
 
     $("cfg-resolution").addEventListener("change", (e) => {
@@ -1053,6 +1025,7 @@
       const [w, h] = v.split("x");
       $("cfg-width").value = w;
       $("cfg-height").value = h;
+      hardware.updateRates();
     });
     for (const id of ["cfg-width", "cfg-height"]) {
       $(id).addEventListener("input", syncResolutionPreset);
@@ -1126,6 +1099,14 @@
   // ------------------------------------------------------------------
   async function init() {
     bindEvents();
+    window.addEventListener("hashchange", () => {
+      resetStreams();
+      if (state.status) applyStatus(state.status);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) resetStreams();
+      else pollStatus();
+    });
     try {
       const cfgResp = await api("/api/config");
       state.config = cfgResp.config;
@@ -1134,7 +1115,6 @@
       toast(err.message, "error", 6000);
     }
     loadDevices();
-    loadUsbForward();
     await refreshSamples();
     try {
       const calib = await api("/api/calibration");
