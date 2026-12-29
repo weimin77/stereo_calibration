@@ -196,14 +196,12 @@ def test_portable_windows_uses_only_bundled_capture_and_physical_cameras(tmp_pat
     from types import SimpleNamespace
 
     from app.camera import enumerate_devices
-    from app.imaging import library_path
     from app import windows_devices
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     monkeypatch.setenv("STEREO_IMAGING_LIB", "external.dll")
-    assert library_path() == tmp_path / "stereo_imaging.dll"
     missing, diag = enumerate_devices(root=tmp_path)
     assert not missing and "解压" in diag["hint"]
     exe = tmp_path / "ffmpeg.exe"
@@ -261,7 +259,6 @@ def test_portable_pair_only_opens_known_or_unambiguous_devices(tmp_path, monkeyp
 def test_portable_calibration_without_images_and_local_override(tmp_path, monkeypatch):
     from app import session
     from app.calibration import save_result
-    from app.imaging import Imaging
 
     original = {"created_at": 1, "image_size": [1920, 1080], "T": [[41], [0], [0]],
                 "K_left": [], "R": [], "board": {"cols": 11, "rows": 8, "square_size_mm": 6},
@@ -278,8 +275,7 @@ def test_portable_calibration_without_images_and_local_override(tmp_path, monkey
     assert s.status()["bundled_calibration"]["reversed"]
     loaded = s.get_calibration()["result"]
     assert loaded["samples_used"] == original["samples_used"]
-    pair, report = Imaging()._precision_pair(s, None, (loaded, None))
-    assert pair[0] == optimized and report["used"]
+    assert s.bundled_precision["result"] == optimized
     s.update_config({"fps": 45})
     save_result(dict(original, created_at=2, samples_used=[]), s.results_dir)
     reopened = session.CalibrationSession(root=tmp_path)

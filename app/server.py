@@ -4,20 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
 
 from fastapi import Body, FastAPI, File, Header, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .calibration import CalibrationError
-from .imaging import Imaging
-from .matcher_params import MODEL, SCHEMAS
 from .session import CalibrationSession, SessionError
 
 
@@ -48,18 +44,6 @@ def create_app(session: CalibrationSession | None = None,
                demo: bool = False, auto_pair: bool = False) -> FastAPI:
     sess = session or CalibrationSession(root=data_dir, auto_connect_virtual=demo)
 
-    imaging = Imaging()
-    rgb_near_available = imaging.has_rgb_near()
-    sgbm_detail_available = imaging.has_sgbm_detail()
-    stereo_precision_available = imaging.has_precision()
-    census5_available = imaging.has_census5()
-    optional_status = {}
-    parameters = SCHEMAS.copy()
-    if MODEL is not None:
-        available = imaging.has_ffs()
-        optional_status[MODEL.name + "_available"] = available
-        parameters[MODEL.name] = {**SCHEMAS[MODEL.name], "available": available}
-
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         sess.start()
@@ -68,7 +52,6 @@ def create_app(session: CalibrationSession | None = None,
                 await asyncio.to_thread(sess.connect_portable_pair)
             yield
         finally:
-            imaging.close()
             sess.shutdown()
 
     app = FastAPI(title="双目相机标定工作台", version="1.0.0", lifespan=lifespan)
@@ -140,33 +123,7 @@ def create_app(session: CalibrationSession | None = None,
 
     @app.get("/api/status")
     async def status():
-        return {**sess.status(), "rgb_near_available": rgb_near_available,
-                "sgbm_detail_available": sgbm_detail_available,
-                "stereo_precision_available": stereo_precision_available,
-                "census5_available": census5_available, **optional_status}
-
-    @app.get("/api/imaging/parameters")
-    async def imaging_parameters():
-        return parameters
-
-    @app.get("/api/imaging/frame")
-    def imaging_frame(sample_id: str | None = None,
-                      matcher: Literal[tuple(SCHEMAS)] = "stereo",
-                      width: int = Query(320, ge=160, le=640), previous: str | None = None,
-                      match_isp: bool | None = None, params: str | None = Query(None, max_length=4096)):
-        overrides = None
-        if params is not None:
-            try:
-                overrides = json.loads(params)
-            except (ValueError, RecursionError) as exc:
-                raise SessionError("匹配参数 JSON 格式无效") from exc
-            if not isinstance(overrides, dict):
-                raise SessionError("匹配参数必须是 JSON 对象")
-        frame = imaging.frame(sess, sample_id, matcher, width, previous, match_isp=match_isp, params=overrides)
-        if frame is None:
-            return Response(status_code=204, headers={"Cache-Control": "no-store"})
-        data, headers = frame
-        return Response(data, media_type="application/octet-stream", headers=headers)
+        return sess.status()
 
     @app.get("/api/stream/{side}")
     async def stream(side: str, request: Request):

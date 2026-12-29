@@ -110,8 +110,6 @@ def main() -> None:
 
     app = create_app(data_dir=args.data_dir, demo=args.demo,
                      auto_pair=frozen and not args.no_connect and not args.demo)
-    if frozen and app.state.session.status().get("bundled_calibration"):
-        url += "/#imaging"
 
     ready_event = threading.Event()
     server = _create_server(uvicorn, app, args.host, port, ready_event)

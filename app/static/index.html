@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>双目相机标定工作台</title>
+  <title>双目标定工作台</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -18,14 +18,10 @@
       </svg>
     </div>
     <div>
-      <h1>双目相机标定工作台</h1>
-      <p>OpenCV 单目 / 双目标定 · 实时棋盘格检测 · 立体校正检查</p>
+      <h1>双目标定工作台</h1>
+      <p>相机采集 · 棋盘格标定 · 极线校正</p>
     </div>
   </div>
-  <nav class="page-tabs" aria-label="工作台页面">
-    <a href="#calibration">双目标定</a>
-    <a href="#imaging">双目成像</a>
-  </nav>
   <div class="top-status">
     <span class="chip" id="chip-left"><i class="dot"></i>左相机&nbsp;<b id="chip-left-text">未连接</b></span>
     <span class="chip" id="chip-right"><i class="dot"></i>右相机&nbsp;<b id="chip-right-text">未连接</b></span>
@@ -38,7 +34,7 @@
   <aside class="sidebar">
     <section class="card" id="camera-config">
       <div class="card-head camera-heading">
-        <h2>相机<span class="calibration-only">与棋盘格</span></h2>
+        <h2>相机与棋盘格</h2>
         <button class="btn tiny hidden" id="btn-driver" aria-controls="driver-panel">
           <svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.5" aria-hidden="true">
             <path d="M1 5h3m4 0h7M1 11h7m4 0h3"/><circle cx="6" cy="5" r="2"/><circle cx="10" cy="11" r="2"/>
@@ -90,7 +86,8 @@
           </label>
         </div>
         <p class="hint hidden" id="mode-hint"></p>
-        <div class="field-row calibration-only">
+        <p class="hint hidden" id="mjpeg-drops" title="本次连接中检测到并丢弃的 MJPEG 异常帧，不含接收上限造成的抽帧。"></p>
+        <div class="field-row">
           <label class="field">
             <span>内角点列数</span>
             <input type="number" id="cfg-board-cols" min="3" max="20" step="1" value="9">
@@ -104,7 +101,7 @@
             <input type="number" id="cfg-square" min="0.1" max="1000" step="0.1" value="25">
           </label>
         </div>
-        <p class="hint calibration-only">内角点是棋盘格内部方格的交点，不是方格数量。例如 9×6 的棋盘格有 10×7 个方格、9×6 个内角点。方格边长必须与实际打印尺寸一致。</p>
+        <p class="hint">内角点是棋盘格内部方格的交点，不是方格数量。例如 9×6 的棋盘格有 10×7 个方格、9×6 个内角点。方格边长必须与实际打印尺寸一致。</p>
       </div>
       <div class="btn-row">
         <button class="btn primary grow" id="btn-connect">应用设置并连接</button>
@@ -118,7 +115,7 @@
         <h2 id="driver-title">硬件参数 <span id="driver-count" class="count"></span></h2>
         <button class="btn tiny" id="driver-back">返回连接设置</button>
       </div>
-      <p class="hint">直接调节当前相机，影响实时测深和新采集的原图。自动模式下可能显示上次的手动值。</p>
+      <p class="hint">直接调节当前相机，影响实时预览和新采集的原图。自动模式下可能显示上次的手动值。</p>
       <div class="driver-tools">
         <label><input type="checkbox" id="driver-link" checked>左右联调</label>
         <button class="btn tiny" id="driver-reload">重新读取</button>
@@ -135,56 +132,7 @@
       </div>
     </section>
 
-    <section class="card imaging-only" id="im-settings">
-      <div class="card-head"><h2>成像设置</h2><span class="sv-label" id="im-engine">stereo_vision</span></div>
-      <div class="form-grid">
-        <label class="field"><span>图像来源</span>
-          <select id="im-source"><option value="">实时双相机</option></select>
-        </label>
-        <label class="field"><span>立体匹配</span>
-          <select id="im-matcher">
-            <option value="stereo">Stereo · accuracy</option>
-            <option value="census5" id="im-census5" hidden disabled>Census · 五路径</option>
-            <option value="stereo_precision" id="im-stereo-precision" hidden disabled>Stereo + SGBM · 多尺度精度优先</option>
-            <option value="rgb_near" id="im-rgb-near" hidden disabled>近距 RGB</option>
-            <option value="sgbm">SGBM · 实时优先</option>
-            <option value="sgbm_detail" id="im-sgbm-detail" hidden disabled>SGBM · 细节优先（HH）</option>
-          </select>
-        </label>
-        <section class="matcher-panel" aria-label="算法参数">
-          <div class="matcher-toolbar">
-            <button type="button" id="im-tune" aria-controls="im-fields" aria-expanded="false" disabled>
-              算法参数 <span id="im-changed"></span>
-            </button>
-            <button type="button" id="im-reset-params" class="btn tiny" disabled
-                    title="恢复当前算法的匹配参数和匹配前 ISP">默认参数</button>
-          </div>
-          <div id="im-fields" hidden></div>
-          <p id="im-param-status" class="hint" role="status" hidden></p>
-        </section>
-        <div class="switch-row">
-          <div>
-            <label class="switch-title" for="im-match-isp">匹配前 ISP</label>
-            <div class="hint-inline" id="im-isp-hint">左右亮度校正、保边降噪与局部增强，仅作用于深度匹配。</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="im-match-isp" aria-describedby="im-isp-hint" disabled>
-            <span class="slider"></span>
-          </label>
-        </div>
-        <label class="field"><span>输出宽度</span>
-          <select id="im-width"><option value="320">320 px · 快速</option><option value="640">640 px · 精细</option></select>
-        </label>
-        <div class="field-row">
-          <label class="field"><span>最近距离 (m)</span><input id="im-near" type="number" min="0.01" max="29.99" step="0.01" value="0.10"></label>
-          <label class="field"><span>最远距离 (m)</span><input id="im-far" type="number" min="0.02" max="30" step="0.01" value="1.00"></label>
-        </div>
-        <p class="hint" id="im-profile"></p>
-        <p class="hint">色标随距离范围变化，范围外的点不显示也不导出。黑色区域表示匹配无效或超出范围。</p>
-      </div>
-    </section>
-
-    <section class="card calibration-only">
+    <section class="card">
       <h2>采集设置</h2>
       <div class="switch-row">
         <div>
@@ -203,7 +151,7 @@
       <p class="hint">手动采集时会等待左右两侧获得时间差不超过设定阈值的画面；请保持棋盘格在采集瞬间静止。</p>
     </section>
 
-    <section class="card calibration-only">
+    <section class="card">
       <h2>标定选项</h2>
       <label class="check-row">
         <input type="checkbox" id="cfg-fix-intrinsics" checked>
@@ -222,53 +170,7 @@
     </section>
   </aside>
 
-  <section class="content imaging-only" id="im-page">
-    <section class="card">
-      <div class="card-head">
-        <h2>双目成像</h2>
-        <span class="chip" id="im-status" role="status">等待画面</span>
-        <button class="btn tiny" id="im-pause">暂停</button>
-      </div>
-      <div class="im-stats">
-        <div>输出尺寸<b id="im-size">—</b></div>
-        <div>成像帧率<b id="im-fps">—</b></div>
-        <div>计算耗时<b id="im-time">—</b></div>
-        <div>同步差<b id="im-sync">—</b></div>
-        <div>有效点数<b id="im-count">—</b></div>
-      </div>
-      <div class="im-views">
-        <div class="im-images">
-          <div class="im-head"><h3>深度图</h3><output id="im-probe">移入查看距离</output></div>
-          <canvas id="im-depth" width="320" height="240" aria-label="深度图"></canvas>
-          <div class="im-scale"><span id="im-near-label"></span><i></i><span id="im-far-label"></span></div>
-          <div class="im-head"><h3 id="im-color-title">参考彩色图</h3><span id="im-order"></span></div>
-          <canvas id="im-color" width="320" height="240" aria-label="左目彩色图"></canvas>
-        </div>
-        <div class="im-scene">
-          <div class="im-head">
-            <h3>点云</h3>
-            <label class="im-cloud-rgb" title="仅切换点云显示，导出的 PLY 保留 RGB 颜色">
-              <input id="im-cloud-rgb" type="checkbox" autocomplete="off" aria-controls="im-cloud">映射 RGB 颜色
-            </label>
-            <label class="im-point-size">点大小
-              <input id="im-point-size" type="range" min="1" max="12" step="1" value="3">
-              <output id="im-point-value" for="im-point-size">3 px</output>
-            </label>
-            <div class="im-cloud-actions">
-              <button class="btn tiny" id="im-fit" title="保持当前角度，显示全部点 (Z)">适应窗口</button>
-              <button class="btn tiny" id="im-reset">重置视角</button>
-              <button class="btn tiny" id="im-save" disabled>导出 PLY</button>
-            </div>
-          </div>
-          <canvas id="im-cloud" tabindex="0" aria-label="三维点云" aria-describedby="im-controls"></canvas>
-          <p class="hint" id="im-controls">左键旋转 · 右键平移 · 滚轮缩放 · 双击设置旋转中心 · Ctrl + 滚轮调点大小</p>
-        </div>
-      </div>
-      <p class="sub" id="im-message" role="status"></p>
-    </section>
-  </section>
-
-  <section class="content calibration-only">
+  <section class="content" id="calibration-page">
     <section class="card">
       <div class="card-head">
         <h2>实时预览</h2>
@@ -453,9 +355,6 @@
 </div>
 
 <div id="toasts" class="toasts"></div>
-<script src="/static/cloud.js"></script>
-<script src="/static/matcher.js"></script>
-<script src="/static/imaging.js"></script>
 <script src="/static/driver.js"></script>
 <script src="/static/app.js"></script>
 </body>

@@ -40,21 +40,25 @@ def test_index_and_static(client):
     res = client.get("/")
     assert res.status_code == 200
     assert res.headers["cache-control"] == "no-cache"
-    assert "双目相机标定工作台" in res.text
+    assert "<title>双目标定工作台</title>" in res.text
+    assert 'id="calibration-page"' in res.text and "btn-switch-page" not in res.text
+    assert "imaging" not in res.text
+    assert not any(path.startswith("/api/imaging") for path in client.get("/openapi.json").json()["paths"])
+    assert client.get("/static/imaging.js").status_code == 404
     assert client.get("/static/index.html").text == res.text
-    for asset in ("cloud.js", "matcher.js", "imaging.js", "driver.js", "app.js", "style.css"):
+    for asset in ("driver.js", "app.js", "style.css"):
         url = re.search(rf'/static/{re.escape(asset)}\?v=[a-f0-9]+', res.text)
         assert url and client.get(url[0]).status_code == 200
 
 
-def test_cloud_script_url_changes_with_content(client, monkeypatch, tmp_path):
+def test_driver_script_url_changes_with_content(client, monkeypatch, tmp_path):
     monkeypatch.setattr("app.server.STATIC_DIR", tmp_path)
-    (tmp_path / "index.html").write_text('<script src="/static/cloud.js"></script>')
-    script = tmp_path / "cloud.js"
-    script.write_text("const useRgb = true;")
+    (tmp_path / "index.html").write_text('<script src="/static/driver.js"></script>')
+    script = tmp_path / "driver.js"
+    script.write_text("const ready = true;")
     original = client.get("/").text
     assert client.get("/").text == original
-    script.write_text("const useRgb = mapRgb.checked;")
+    script.write_text("const ready = false;")
     assert client.get("/").text != original
 
 

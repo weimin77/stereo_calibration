@@ -6,21 +6,38 @@ import time
 
 import cv2
 import numpy as np
+import simplejpeg
 
 from .camera import CameraStream, Frame
 
 
-def mjpeg_frames(pipe):
+def mjpeg_frames(pipe, on_incomplete=None):
     buf = bytearray()
     while chunk := pipe.read1(65536):
         buf.extend(chunk)
         while (end := buf.find(b"\xff\xd9")) >= 0:
             start = buf.rfind(b"\xff\xd8", 0, end)
             if start >= 0:
+                # 前一帧缺少 EOI 时，只解码最后一个 SOI 开始的完整帧。
+                if start and on_incomplete:
+                    for _ in range(buf.count(b"\xff\xd8", 0, start)):
+                        on_incomplete()
                 yield bytes(buf[start:end + 2])
+            elif on_incomplete:
+                on_incomplete()
             del buf[:end + 2]
         if len(buf) > 32 * 1024 * 1024:
             raise OSError("MJPEG 帧异常")
+
+
+def decode_mjpeg(data, width, height):
+    # 即使有首尾标记，压缩数据仍可能缺失。宽松解码会用灰块补齐并返回正常尺寸。
+    try:
+        if simplejpeg.decode_jpeg_header(data, strict=True)[:2] != (height, width):
+            return None
+        return simplejpeg.decode_jpeg(data, colorspace="BGR", strict=True)
+    except ValueError:
+        return None
 
 
 def yuy2_frames(pipe, width, height):
@@ -38,12 +55,26 @@ class WindowsCameraStream(CameraStream):
         self.driver_fps = driver_fps
         self.control_id = None
         self.process = None
+        self._mjpeg_dropped = 0
 
     def status(self):
         info = super().status()
         info["kind"] = "dshow"
         info["control_id"] = self.control_id if info["connected"] else None
+        if self.capture_format == "mjpeg":
+            with self._lock:
+                info["mjpeg_dropped"] = self._mjpeg_dropped
         return info
+
+    def _reject_mjpeg(self):
+        with self._lock:
+            self._mjpeg_dropped += 1
+            # 单次丢帧保留上一张有效图的原时间戳，持续损坏则停止使用旧画面。
+            if self._frame is None or time.monotonic() - self._frame.timestamp > 1:
+                self._frame = None
+                self._timestamps.clear()
+                self._state = "connecting"
+                self._error = "正在丢弃损坏的 MJPEG 帧，请检查相机和 USB 连接。"
 
     def stop(self, timeout=2.0):
         self._stop.set()
@@ -73,7 +104,8 @@ class WindowsCameraStream(CameraStream):
                     self.control_id = secrets.token_hex(12)
                     last_tick = -1
                     try:
-                        frames = yuy2_frames(proc.stdout, w, h) if raw else mjpeg_frames(proc.stdout)
+                        frames = (yuy2_frames(proc.stdout, w, h) if raw
+                                  else mjpeg_frames(proc.stdout, self._reject_mjpeg))
                         for data in frames:
                             if self._stop.is_set():
                                 break
@@ -82,11 +114,14 @@ class WindowsCameraStream(CameraStream):
                             tick = int(now * self.requested_fps)
                             if tick == last_tick:
                                 continue
-                            buf = np.frombuffer(data, np.uint8)
-                            image = (cv2.cvtColor(buf.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUY2)
-                                     if raw else cv2.imdecode(buf, cv2.IMREAD_COLOR))
-                            if image is None or image.shape[:2] != (self.requested_height, self.requested_width):
-                                continue
+                            if raw:
+                                buf = np.frombuffer(data, np.uint8)
+                                image = cv2.cvtColor(buf.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUY2)
+                            else:
+                                image = decode_mjpeg(data, w, h)
+                                if image is None:
+                                    self._reject_mjpeg()
+                                    continue
                             last_tick = tick
                             with self._lock:
                                 self._seq += 1

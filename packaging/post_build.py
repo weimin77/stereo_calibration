@@ -23,7 +23,7 @@ def main() -> None:
     args = parser.parse_args()
     if not DIST_APP.is_dir():
         raise SystemExit(f"未找到打包目录: {DIST_APP}，请先运行 PyInstaller")
-    for name in ("StereoCalibration.exe", "_internal/stereo_imaging.dll", "_internal/ffmpeg.exe",
+    for name in ("StereoCalibration.exe", "_internal/ffmpeg.exe",
                  "_internal/app/directshow.ps1", "_internal/app/static/index.html"):
         if not (DIST_APP / name).is_file():
             raise SystemExit(f"缺少必要组件 {name}")
@@ -34,9 +34,12 @@ def main() -> None:
     elif rig.exists():
         raise SystemExit("运行目录已有内置标定，请从干净的 PyInstaller 输出重新打包")
     notices = DIST_APP / "third_party"
-    shutil.copytree(ROOT / "build/win64/runtime/third_party", notices, dirs_exist_ok=True)
+    notices.mkdir(exist_ok=True)
+    for file in (ROOT / "build/win64/runtime/third_party").iterdir():
+        if file.name.lower().startswith("ffmpeg"):
+            shutil.copyfile(file, notices / file.name)
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", notices / "Python.txt")
-    for name in ("opencv-python-headless", "numpy", "fastapi", "uvicorn", "pydantic", "starlette",
+    for name in ("opencv-python-headless", "simplejpeg", "numpy", "fastapi", "uvicorn", "pydantic", "starlette",
                  "anyio", "pydantic-core", "python-multipart", "click", "typing-extensions", "h11",
                  "idna", "typing-inspection", "annotated-doc", "annotated-types", "opentelemetry-api"):
         try:
@@ -57,9 +60,7 @@ def main() -> None:
                 "StereoCalibration.exe", "_internal", "third_party", TARGET_TXT
             ):
                 continue
-            if path.suffix.lower() in (".pth", ".pt", ".onnx", ".safetensors") or any(
-                s in rel.as_posix().lower() for s in ("fastfoundation", "ffs_worker", "torch", "calibration_latest")
-            ):
+            if "calibration_latest" in rel.name.lower():
                 raise SystemExit(f"不允许分发 {rel}")
             zf.write(path, Path("StereoCalibration") / rel)
     tmp.replace(ZIP_PATH)

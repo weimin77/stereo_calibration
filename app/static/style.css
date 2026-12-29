@@ -71,7 +71,7 @@ p { margin: 0; }
   box-shadow: 0 6px 18px rgba(77, 163, 255, 0.3);
 }
 .brand p { color: var(--muted); font-size: 12px; margin-top: 1px; }
-.top-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.top-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
 
 .chip {
   display: inline-flex;
@@ -131,6 +131,7 @@ p { margin: 0; }
 .sidebar .card > h2 { margin-bottom: 12px; }
 .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .hint { color: var(--muted); font-size: 11.5px; line-height: 1.55; margin-top: 2px; }
+#mjpeg-drops.warn { color: var(--warn); }
 .device-hint {
   color: #ffd88a;
   background: var(--warn-soft);
@@ -753,97 +754,6 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
   .btn.big { width: 100%; }
   .capture-meta { text-align: left; }
   .sidebar { grid-template-columns: 1fr; }
-}
-
-/* 双目成像 */
-body:not(.imaging) .imaging-only, body.imaging .calibration-only { display: none; }
-#im-settings { order: -1; min-width: 0; }
-@media (min-width: 1181px) {
-  body.imaging .sidebar {
-    max-height: calc(100dvh - 98px);
-    overflow-y: auto;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
-    padding-right: 4px;
-  }
-  body.imaging .sidebar > .card { flex-shrink: 0; }
-}
-.matcher-panel { border: 1px solid var(--border); background: #101924; border-radius: 10px; }
-.matcher-toolbar { display: flex; align-items: center; gap: 8px; padding-right: 8px; }
-#im-tune {
-  flex: 1; text-align: left; display: flex; gap: 7px; align-items: center; padding: 12px 8px 12px 12px;
-  color: var(--text); font: 600 13px var(--sans); cursor: pointer; border: 0; background: transparent;
-}
-#im-tune::before {
-  content: ""; width: 6px; height: 6px; border: solid var(--accent); border-width: 0 1.5px 1.5px 0;
-  transform: rotate(-45deg); margin-right: 3px;
-}
-#im-tune[aria-expanded="true"]::before { transform: rotate(45deg) translateY(-2px); }
-#im-changed { color: var(--accent); font-size: 11px; font-weight: 500; }
-#im-fields details { border-top: 1px solid var(--border-soft); padding: 0 10px; }
-#im-fields summary { font-size: 12px; font-weight: 600; color: var(--text-soft); cursor: pointer; padding: 9px 0; }
-#im-fields details[open] summary { color: #91c9ff; }
-#im-fields .hint { padding: 0 0 10px; }
-.param-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding-bottom: 10px; }
-.param-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 11.5px; color: var(--text-soft); }
-.param-field.edited > span { color: #82c1ff; }
-.param-field input[type="number"], .param-field select { height: 30px; background-color: var(--panel); }
-.param-field:has(input[type="checkbox"]) { flex-direction: row-reverse; align-items: center; justify-content: flex-end; gap: 6px; }
-.param-field input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
-.param-field input:invalid { border-color: var(--warn); }
-#im-param-status { padding: 0 10px 9px; color: var(--ok); }
-#im-param-status.error { color: var(--warn); }
-.page-tabs { display: flex; gap: 3px; padding: 3px; background: #090f16; border: 1px solid var(--border); border-radius: 10px; }
-.page-tabs a { color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 600; padding: 7px 16px; border-radius: 7px; }
-.page-tabs a[aria-current] { background: #203a55; color: #9ed2ff; }
-.page-tabs a:hover { color: white; }
-.sv-label,.im-head span { color: var(--muted); font: 12px var(--mono); }
-#im-pause[hidden] { display:none; }
-#im-status { margin-left: auto; }
-.im-stats { display: grid; grid-template-columns: repeat(5, 1fr); background: var(--bg-soft); padding: 12px; border-radius: 9px; gap: 12px; }
-.im-stats div { color: var(--muted); font-size: 12px; }
-.im-stats b { display: block; margin-top: 5px; font: 600 16px var(--mono); color: var(--text); }
-.im-views { display: grid; grid-template-columns: minmax(250px, 35%) minmax(0,1fr); gap: 18px; margin: 14px 0; }
-.im-head { display:flex; align-items:center; gap:8px; height: 36px; }
-.im-head h3 { margin-right:auto; }
-.im-head output { color:var(--accent); font-size:12px; }
-.im-images canvas, #im-cloud { display:block; width:100%; border-radius:8px; background:#070c12; }
-#im-depth { cursor:crosshair; }
-.im-scene { display:grid; grid-template-rows:auto minmax(320px,1fr) auto; gap:0; min-width:0; container-type:inline-size; }
-#im-cloud { contain:size; width:100%; height:100%; min-height:0; cursor:grab; touch-action:none; }
-.im-scene .im-head { height:auto; min-height:36px; flex-wrap:wrap; padding:4px 0; }
-.im-cloud-rgb, .im-point-size { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-soft); }
-.im-cloud-rgb { cursor:pointer; white-space:nowrap; }
-.im-cloud-rgb input { margin:0; accent-color:var(--accent); cursor:pointer; }
-.im-point-size input { width:88px; accent-color:var(--accent); cursor:pointer; }
-.im-point-size output { min-width:36px; font-family:var(--mono); }
-.im-cloud-actions { display:flex; gap:inherit; }
-@container (max-width: 555px) {
-  .im-scene .im-head { gap:6px; }
-  .im-point-size input { width:66px; }
-  .im-cloud-actions .btn { padding-inline:6px; }
-}
-@container (max-width: 500px) {
-  .im-cloud-actions { margin-left:auto; }
-}
-#im-cloud:focus-visible { outline:2px solid var(--accent); }
-#im-cloud:active { cursor:grabbing; }
-.im-scene p { text-align:center; padding-top:6px; }
-.im-scale { display:flex; align-items:center; gap:8px; padding:6px 0; color:var(--text-soft); font:11px var(--mono); }
-.im-scale i { flex:1; height:6px; border-radius:8px; }
-#im-message { line-height:1.6; }
-#im-message.error { color:var(--warn); }
-@media(max-width:1180px) {
-  body.imaging .sidebar { position:static; grid-template-columns:repeat(2,minmax(0,1fr)); }
-  body.imaging .layout {display:flex; flex-direction:column-reverse; align-items:stretch;}
-  body.imaging #im-page { order:0; }
-}
-@media(max-width:760px) {
-  .im-views, body.imaging .sidebar {grid-template-columns:1fr;}
-  .im-stats {grid-template-columns:repeat(3,1fr);}
-  .im-stats b {font-size:13px;}
-  .im-scene {grid-template-rows:auto 360px auto;}
-  .topbar { position:static; }
 }
 
 /* Windows 直连相机 */

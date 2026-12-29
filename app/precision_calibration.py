@@ -1,4 +1,4 @@
-"""仅供成像的候选标定。用棋盘外特征检验镜头模型的外推，原始标定保持不变。"""
+"""用于固定组件的候选标定。用棋盘外特征检验镜头模型的外推，原始标定保持不变。"""
 
 import cv2
 import numpy as np
@@ -137,7 +137,7 @@ def _geometry_ok(result, candidate):
 
 
 def refine_calibration(result, store):
-    """返回成像用参数与背景垂直残差（640 px 宽）。证据不足时沿用原标定。"""
+    """返回候选标定参数与背景垂直残差（640 px 宽）。证据不足时沿用原标定。"""
     report = {"used": False, "before_px": None, "after_px": None, "matches": 0}
     try:
         if store is None or len(result["samples_used"]) < RECOMMENDED_SAMPLES:

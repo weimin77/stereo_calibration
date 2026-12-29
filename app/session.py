@@ -551,33 +551,6 @@ class CalibrationSession:
             cam = self._cameras.get(side)
         return cam is not None and cam.is_active()
 
-    def imaging_pair(self, sample_id: str | None = None):
-        """成像只需要新鲜、同步的原始帧，不依赖实时棋盘格检测。"""
-        with self._lock:
-            result = self._require_result()
-            cfg = self.config_store.get()
-            if self._result_stale():
-                raise SessionError("标定已过期，请先重新标定", 409)
-            if sample_id is None:
-                cameras = [self._cameras.get(side) for side in ("left", "right")]
-                if not all(cam and cam.status()["connected"] for cam in cameras):
-                    raise SessionError("请连接左右相机，或选择已保存的样本", 409)
-                left, right = [cam.latest() for cam in cameras]
-                if not left or not right or time.monotonic() - min(left.timestamp, right.timestamp) > 1:
-                    raise SessionError("相机画面已过期，正在等待新帧", 409)
-                delta = abs(left.timestamp - right.timestamp) * 1000
-                if delta > cfg.max_sync_diff_ms:
-                    raise SessionError(f"左右帧相差 {delta:.0f} ms，正在等待同步", 409)
-                return result, cfg, left.image, right.image, delta, (left.timestamp, right.timestamp)
-        sample = self.store.get(sample_id)
-        if not sample:
-            raise SessionError("样本不存在", 404)
-        try:
-            images = [self.store.load_image(sample, side) for side in ("left", "right")]
-        except FileNotFoundError as exc:
-            raise SessionError(str(exc), 404) from exc
-        return result, cfg, *images, None, None
-
     def get_stream_jpeg(self, side: str) -> bytes | None:
         """按需分路编码最新帧。多个客户端共享同一份 JPEG，慢客户端不积压旧帧。"""
         with self._preview_locks[side]:

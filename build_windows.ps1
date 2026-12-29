@@ -3,7 +3,7 @@
 param([switch]$WithCalibration)
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
-foreach ($component in @("ffmpeg.exe", "stereo_imaging.dll", "third_party\FFmpeg-build.txt")) {
+foreach ($component in @("ffmpeg.exe", "third_party\FFmpeg-build.txt")) {
     if (-not (Test-Path -LiteralPath "build\win64\runtime\$component")) {
         throw "缺少 Windows 组件 $component，请先按 README 运行 packaging/build_windows_native.sh"
     }

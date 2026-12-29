@@ -261,7 +261,7 @@
       if (cam.state === "connecting") {
         placeholder.classList.add("loading");
         phText.textContent = "正在打开相机…";
-        phSub.textContent = `设备 ${cam.device}`;
+        phSub.textContent = cam.error || `设备 ${cam.device}`;
       } else if (cam.state === "connected") {
         placeholder.classList.add("loading");
         phText.textContent = "正在获取画面…";
@@ -276,7 +276,7 @@
       }
     }
 
-    const wantStream = !document.hidden && location.hash !== "#imaging" &&
+    const wantStream = !document.hidden &&
       ["connected", "connecting", "reconnecting"].includes(cam.state);
     const img = $(`${side}-stream`);
     if (wantStream && !state.streams[side]) {
@@ -347,7 +347,6 @@
   function applyStatus(st) {
     state.status = st;
     hardware.status(st.cameras);
-    window.imagingView.status(st);
     if (st.config) {
       if (!ispSaving && (!state.config || ispKey(st.config) !== ispKey(state.config))) {
         renderIsp(st.config);
@@ -374,6 +373,13 @@
     };
     camChip("left");
     camChip("right");
+
+    const drops = $("mjpeg-drops");
+    const leftDrops = st.cameras.left.mjpeg_dropped;
+    const rightDrops = st.cameras.right.mjpeg_dropped;
+    drops.classList.toggle("hidden", leftDrops == null || rightDrops == null);
+    drops.classList.toggle("warn", leftDrops > 0 || rightDrops > 0);
+    drops.textContent = `本次连接已丢弃坏帧 · 左 ${leftDrops ?? 0} 帧 · 右 ${rightDrops ?? 0} 帧`;
 
     const sampleChip = $("chip-samples");
     sampleChip.querySelector("b").textContent = st.samples.count;
@@ -539,7 +545,6 @@
     try {
       const st = await api("/api/cameras/connect", { method: "POST", body: payload });
       resetStreams();
-      window.imagingView.live();
       applyStatus(st);
       toast(st.both_connected ? "双目相机已连接" : "已发送连接请求，正在打开相机…", "success");
       pollStatus();
@@ -602,7 +607,6 @@
         version: data.version,
         count: data.count,
       };
-      window.imagingView.samples(state.samples.list);
       renderSamples();
     } catch (err) {
       toast(err.message, "error");
@@ -756,7 +760,7 @@
     box.replaceChildren();
     const warnings = r.warnings || [];
     const tx = r.T?.[0]?.[0], disparity = r.epipolar?.mean_disparity_px;
-    // 与成像页的正视差换序条件一致。仅合并两条已知的方向提示，保留其他异常。
+    // 仅合并两条已知的方向提示，保留其他异常。
     const reversed = tx > 0 && disparity < 0 && r.P2?.[0]?.[3] > 0 &&
       r.P2?.[1]?.[3] === 0 && r.baseline_mm > 0;
     const orderWarnings = reversed ? warnings.filter(w =>
@@ -765,10 +769,10 @@
       const details = document.createElement("details");
       details.className = "order-note";
       const summary = document.createElement("summary");
-      summary.textContent = "双目成像会自动对调左右图像进行匹配。请保持标定时的相机顺序，无需为此重拍。";
+      summary.textContent = "当前左右顺序产生负视差。请保持采集顺序并导出完整 JSON，在 stereo_vision 中导入后自动换序。";
       details.appendChild(summary);
       const metrics = document.createElement("div");
-      metrics.textContent = `原始顺序下 Tx = ${fmt(tx, 2)} mm，平均视差 ${fmt(disparity, 2)} px。换序仅用于工作台成像，原图和标定文件保留采集顺序。`;
+      metrics.textContent = `原始顺序下 Tx = ${fmt(tx, 2)} mm，平均视差 ${fmt(disparity, 2)} px。原图和标定文件保留采集顺序。`;
       details.appendChild(metrics);
       for (const w of orderWarnings) {
         const item = document.createElement("div");
@@ -1099,10 +1103,6 @@
   // ------------------------------------------------------------------
   async function init() {
     bindEvents();
-    window.addEventListener("hashchange", () => {
-      resetStreams();
-      if (state.status) applyStatus(state.status);
-    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) resetStreams();
       else pollStatus();
@@ -1116,16 +1116,6 @@
     }
     loadDevices();
     await refreshSamples();
-    try {
-      const calib = await api("/api/calibration");
-      if (calib.state === "done" && calib.result) {
-        state.calib.data = calib.result;
-        state.calib.loadedKey = calib.result.created_at;
-        renderCalibrationResult(calib.result);
-      }
-    } catch (err) {
-      /* 忽略 */
-    }
     await pollStatus();
     setInterval(pollStatus, 350);
   }
