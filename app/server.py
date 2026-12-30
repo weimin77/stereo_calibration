@@ -95,8 +95,8 @@ def create_app(session: CalibrationSession | None = None,
 
     # ---- 相机 ----
     @app.get("/api/cameras/modes")
-    def camera_modes(left: str, right: str):
-        return {"modes": sess.camera_modes(left, right)}
+    def camera_modes(left: str, right: str, layout: str = "dual"):
+        return {"modes": sess.camera_modes(left, right, layout)}
 
     @app.get("/api/cameras/controls")
     def camera_controls():

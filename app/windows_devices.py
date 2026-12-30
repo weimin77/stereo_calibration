@@ -114,3 +114,18 @@ def common_modes(exe: str, left: str, right: str) -> list[dict]:
             modes.setdefault((fmt, size), set()).update({lo, hi} & {low, high})
     return [{"format": fmt, "size": size, "rates": sorted(f for f in rates if 0 < f <= 120)}
             for (fmt, size), rates in sorted(modes.items())]
+
+
+def sbs_modes(exe: str, path: str) -> list[dict]:
+    """按单目尺寸返回驱动支持的左右拼接规格，排除同一设备的普通单目模式。"""
+    modes = {}
+    for fmt, size, lo, hi in _video_modes(exe, path):
+        width, height = map(int, size.split("x"))
+        if width % 4 or height % 2 or width <= 2 * height:
+            continue
+        if not (160 <= width // 2 <= 4096 and 120 <= height <= 4096):
+            continue
+        eye = f"{width // 2}x{height}"
+        modes.setdefault((fmt, eye), set()).update((lo, hi))
+    return [{"format": fmt, "size": eye, "rates": sorted(f for f in rates if 0 < f <= 120)}
+            for (fmt, eye), rates in sorted(modes.items())]

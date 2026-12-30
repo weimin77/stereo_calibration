@@ -9,6 +9,67 @@ window.cameraHardware = function (api) {
   let modes = [], modeSeq = 0, direct = false, open = false, busy = false, session = "";
   let snapshot = null, cells = [], preferredRate = 0;
 
+  const layout = $("cfg-layout"), single = $("cfg-sbs-device");
+  const shared = () => layout.value === "sbs";
+  const selectedDevices = () => shared() ? [single.value, single.value] :
+    sides.map(s => $("cfg-" + s + "-device").value);
+  const savedSizes = {}, savedLimits = {};
+  let previousLayout = layout.value;
+  const dualHint = $("pair-hint").textContent;
+
+  function setSize(value) {
+    const [width, height] = value.split("x");
+    $("cfg-width").value = width;
+    $("cfg-height").value = height;
+  }
+
+  function showLayout() {
+    const sbs = shared();
+    if (previousLayout !== layout.value) {
+      savedSizes[previousLayout] = size();
+      savedLimits[previousLayout] = $("cfg-fps").value;
+      $("cfg-fps").value = savedLimits[layout.value] || 30;
+      previousLayout = layout.value;
+      setSize(savedSizes[layout.value] || (sbs ? "1280x720" : "640x480"));
+    }
+    for (const side of sides) $("cfg-" + side + "-device").parentElement.classList.toggle("hidden", sbs);
+    single.parentElement.classList.toggle("hidden", !sbs);
+    $("cfg-resolution-label").textContent = sbs ? "单目分辨率" : "分辨率";
+    $("cfg-width").readOnly = $("cfg-height").readOnly = sbs;
+    $("pair-hint").textContent = sbs
+      ? "左右画面取自同一帧。按设备和单目尺寸单独保存标定，切换工作台前请先断开相机。"
+      : dualHint;
+    const hint = $("device-hint");
+    hint.textContent = sbs ? (single.value ? "" : "请接入 Windows 直连双目相机。") : hint.dataset.dual || "";
+    hint.classList.toggle("hidden", !hint.textContent);
+  }
+
+  function devices(list, diagnostics, cfg) {
+    const ids = list.map(d => d.id);
+    const independent = list.filter(d => !d.sbs_hint).map(d => d.id);
+    const selects = sides.map(s => $("cfg-" + s + "-device"));
+    const selected = selects.map((sel, i) =>
+      [sel.value, cfg?.camera_layout !== "sbs" && cfg?.[sides[i] + "_device"]].find(id => ids.includes(id)));
+    if (selected[0] === selected[1]) selected[1] = undefined;
+    for (const [i, sel] of selects.entries()) {
+      selected[i] ??= [...independent, ...ids].find(id => id !== selected[1 - i]);
+      sel.replaceChildren(...list.map(d => new Option(d.label, d.id)));
+      sel.value = selected[i] || "";
+    }
+    const directList = list.filter(d => d.kind === "dshow");
+    const preferred = directList.find(d => d.sbs_hint);
+    const chosen = [shared() && single.value, cfg?.camera_layout === "sbs" && cfg.left_device, preferred?.id]
+      .find(id => directList.some(d => d.id === id));
+    single.replaceChildren(...directList.map(d => new Option(d.label, d.id)));
+    if (chosen) single.value = chosen;
+    layout.parentElement.classList.toggle("hidden", !directList.length && !shared());
+    if (ids.length === 1 && preferred) layout.value = "sbs";
+    $("device-hint").dataset.dual = diagnostics?.hint ||
+      (ids.length < 2 ? "请接入两台独立相机，或选择单设备左右拼接。" : "");
+    loadModes();
+  }
+  layout.onchange = single.onchange = () => loadModes();
+
   function updateRates() {
     const match = modes.find(m => m.format === format.value && m.size === size());
     const rates = match?.rates || [];
@@ -16,6 +77,13 @@ window.cameraHardware = function (api) {
     rate.value = String(rates.includes(preferredRate) ? preferredRate : 0);
     const hint = $("mode-hint");
     hint.classList.toggle("hidden", !direct);
+    if (shared()) {
+      const [w, h] = size().split("x");
+      hint.textContent = match
+        ? `拼接帧 ${2 * w} × ${h} · 驱动 ${rates.join(" / ") || "自动"} fps`
+        : "未找到左右拼接规格，请检查设备选择或刷新设备。";
+      return;
+    }
     hint.textContent = !match && modes.length ? "未发现两台相机共同支持的此规格。" :
       (rates.length ? "驱动报告 " + rates.join(" / ") + " fps。" : "驱动自动选择帧率。") +
       (format.value === "yuyv422" ? "重连时会验证双路出帧，失败时尝试恢复原 MJPEG 连接。" :
@@ -25,8 +93,12 @@ window.cameraHardware = function (api) {
   function updateSizes() {
     const sizes = modes.filter(m => m.format === format.value).map(m => m.size);
     const area = value => value.split("x").reduce((n, v) => n * Number(v), 1);
-    const list = (sizes.length ? sizes : presets).slice().sort((a, b) => area(a) - area(b));
-    resolution.replaceChildren(...list.map(s => new Option(s.replace("x", " × "), s)), new Option("自定义", "custom"));
+    const list = (shared() || sizes.length ? sizes : presets).slice().sort((a, b) => area(a) - area(b));
+    const options = list.map(s => new Option(s.replace("x", " × "), s));
+    if (!shared()) options.push(new Option("自定义", "custom"));
+    else if (list.length && !list.includes(size())) setSize(list.includes("1280x720") ? "1280x720" : list[0]);
+    resolution.replaceChildren(...options);
+    resolution.disabled = !options.length;
     resolution.value = list.includes(size()) ? size() : "custom";
     updateRates();
   }
@@ -35,7 +107,8 @@ window.cameraHardware = function (api) {
 
   async function loadModes() {
     const seq = ++modeSeq;
-    const [left, right] = sides.map(s => $("cfg-" + s + "-device").value);
+    showLayout();
+    const [left, right] = selectedDevices();
     direct = left.startsWith("dshow:") && right.startsWith("dshow:");
     $("driver-mode").classList.toggle("hidden", !direct);
     $("fps-label").textContent = direct ? "接收上限" : "帧率";
@@ -43,10 +116,10 @@ window.cameraHardware = function (api) {
     modes = [];
     for (const option of format.options) option.disabled = false;
     updateSizes();
-    if (!direct || left === right) return;
-    $("mode-hint").textContent = "正在读取两台相机共同支持的规格…";
+    if (!direct || (!shared() && left === right)) return;
+    $("mode-hint").textContent = shared() ? "正在读取拼接规格…" : "正在读取两台相机共同支持的规格…";
     try {
-      const data = await api("/api/cameras/modes?" + new URLSearchParams({left, right}));
+      const data = await api("/api/cameras/modes?" + new URLSearchParams({left, right, layout: layout.value}));
       if (seq !== modeSeq) return;
       modes = data.modes;
       for (const option of format.options) {
@@ -106,7 +179,7 @@ window.cameraHardware = function (api) {
       return box;
     }
     const id = "hw-" + side + "-" + key;
-    const name = (side === "left" ? "左目" : "右目") + title;
+    const name = (snapshot.controls.right ? (side === "left" ? "左目" : "右目") : "双目共用") + title;
     const auto = element("input");
     Object.assign(auto, {type: "checkbox", id: id + "-auto", disabled: !spec.canManual});
     auto.setAttribute("aria-label", name + "自动");
@@ -178,15 +251,22 @@ window.cameraHardware = function (api) {
     $("driver-count").textContent = "";
     if (!data) return;
     const {left, right} = data.controls;
+    const one = !right;
+    $("driver-link").parentElement.classList.toggle("hidden", one);
+    const heads = document.querySelectorAll(".driver-head b");
+    heads[0].textContent = one ? "双目共用" : "左相机";
+    heads[1].classList.toggle("hidden", one);
+    $("driver-fields").classList.toggle("shared", one);
     for (const [key, label] of Object.entries(data.labels)) {
-      const a = left[key], b = right[key];
+      const a = left[key], b = right?.[key];
       if (!a && !b) continue;
       const row = element("div", "driver-grid driver-row");
       const name = element("div", "driver-name", label);
       const bounds = s => s ? s.min + " ~ " + s.max : "—";
-      name.append(element("small", "", compatible(a, b) ? bounds(a) : "单独调节"));
-      if (!compatible(a, b)) name.title = "左 " + bounds(a) + " · 右 " + bounds(b);
-      row.append(name, makeCell("left", key, a, label), makeCell("right", key, b, label));
+      name.append(element("small", "", one || compatible(a, b) ? bounds(a) : "单独调节"));
+      if (!one && !compatible(a, b)) name.title = "左 " + bounds(a) + " · 右 " + bounds(b);
+      row.append(name, makeCell("left", key, a, label));
+      if (!one) row.append(makeCell("right", key, b, label));
       rows.append(row);
     }
     $("driver-count").textContent = rows.childElementCount + " 项";
@@ -234,13 +314,13 @@ window.cameraHardware = function (api) {
   function status(cameras) {
     const next = keyOf({left: cameras.left.control_id, right: cameras.right.control_id});
     $("btn-driver").disabled = !next;
-    $("btn-driver").title = next ? "调节当前已连接的两台相机" : "连接两台 Windows 直连相机后可调节";
+    $("btn-driver").title = next ? "调节当前相机硬件参数" : "连接 Windows 直连相机后可调节";
     $("btn-driver").classList.toggle("hidden", !direct && !next);
     if (session === next) return;
     session = next;
     render(null);
     actions();
-    if (!session) info("请返回连接设置，等待两台相机就绪。", "warn");
+    if (!session) info("请返回连接设置，等待相机就绪。", "warn");
     else if (open) sync();
   }
 
@@ -264,13 +344,20 @@ window.cameraHardware = function (api) {
     info("已载入双目手动项的默认值，自动模式保持不变。");
   };
   return {
-    status, loadModes, updateRates,
+    status, loadModes, updateRates, devices, shared,
     config(cfg) {
+      previousLayout = layout.value = cfg.camera_layout || "dual";
       format.value = cfg.capture_format || "mjpeg";
       preferredRate = cfg.driver_fps || 0;
     },
     captureSettings() {
-      return direct ? {capture_format: format.value, driver_fps: Number(rate.value)} : {};
+      const [left_device, right_device] = selectedDevices();
+      if (shared() && !modes.some(m => m.format === format.value && m.size === size())) {
+        throw new Error("请等待驱动规格加载并选择有效的双目拼接分辨率");
+      }
+      const settings = {camera_layout: layout.value, left_device, right_device};
+      if (direct) Object.assign(settings, {capture_format: format.value, driver_fps: Number(rate.value)});
+      return settings;
     },
   };
 };

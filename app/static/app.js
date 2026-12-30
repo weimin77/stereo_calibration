@@ -160,26 +160,6 @@
     });
   }
 
-  function renderDeviceSelects(diagnostics) {
-    const left = $("cfg-left-device");
-    const right = $("cfg-right-device");
-    const ids = state.devices.map(d => d.id);
-    const selected = [left, right].map((sel, i) => {
-      const saved = state.config?.[i === 0 ? "left_device" : "right_device"];
-      return [sel.value, saved].find(id => ids.includes(id));
-    });
-    if (selected[0] === selected[1]) selected[1] = undefined;
-    for (const [i, sel] of [left, right].entries()) {
-      selected[i] ??= ids.find(id => id !== selected[1 - i]);
-      sel.replaceChildren(...state.devices.map(d => new Option(d.label, d.id)));
-      sel.value = selected[i] || "";
-    }
-    const hint = $("device-hint");
-    hint.textContent = diagnostics?.hint || (ids.length < 2 ? "请接入两台相机后刷新设备。" : "");
-    hint.classList.toggle("hidden", !hint.textContent);
-    hardware.loadModes();
-  }
-
   async function loadDevices(showToast = false) {
     try {
       const query = showToast ? "?refresh=1" : "";
@@ -187,7 +167,7 @@
       state.devices = (data.devices || []).filter(d =>
         d.kind === "dshow" || (!data.diagnostics?.is_wsl && d.kind === "usb")
       );
-      renderDeviceSelects(data.diagnostics);
+      hardware.devices(state.devices, data.diagnostics, state.config);
       if (showToast) toast(`已刷新设备列表（${state.devices.length} 项）`, "success");
     } catch (err) {
       toast(err.message, "error");
@@ -201,8 +181,6 @@
       return v;
     };
     const payload = {
-      left_device: $("cfg-left-device").value,
-      right_device: $("cfg-right-device").value,
       width: num("cfg-width", "宽度"),
       height: num("cfg-height", "高度"),
       fps: num("cfg-fps", "帧率"),
@@ -214,7 +192,7 @@
     if (!payload.left_device || !payload.right_device) {
       throw new Error("请选择左右相机设备");
     }
-    if (payload.left_device === payload.right_device) {
+    if (payload.camera_layout !== "sbs" && payload.left_device === payload.right_device) {
       throw new Error("左右相机不能选择同一个设备");
     }
     return payload;
@@ -345,6 +323,13 @@
   }
 
   function applyStatus(st) {
+    const prev = state.status?.config;
+    if (prev && (prev.camera_layout !== st.config.camera_layout ||
+        (st.config.camera_layout === "sbs" && ["left_device", "width", "height"].some(k => prev[k] !== st.config[k])))) {
+      state.samples.version = -1;
+      state.calib.loadedKey = null;
+      resetStreams();
+    }
     state.status = st;
     hardware.status(st.cameras);
     if (st.config) {
@@ -379,7 +364,8 @@
     const rightDrops = st.cameras.right.mjpeg_dropped;
     drops.classList.toggle("hidden", leftDrops == null || rightDrops == null);
     drops.classList.toggle("warn", leftDrops > 0 || rightDrops > 0);
-    drops.textContent = `本次连接已丢弃坏帧 · 左 ${leftDrops ?? 0} 帧 · 右 ${rightDrops ?? 0} 帧`;
+    drops.textContent = st.cameras.left.shared ? `本次连接已丢弃拼接坏帧 ${leftDrops ?? 0} 帧` :
+      `本次连接已丢弃坏帧 · 左 ${leftDrops ?? 0} 帧 · 右 ${rightDrops ?? 0} 帧`;
 
     const sampleChip = $("chip-samples");
     sampleChip.querySelector("b").textContent = st.samples.count;
@@ -390,12 +376,12 @@
     const cstate = st.calibration.state;
     const preset = st.bundled_calibration;
     const hint = $("pair-hint");
-    if (preset && !st.calibration.stale) {
+    if (!hardware.shared() && preset && !st.calibration.stale) {
       const size = preset.image_size.join("×");
       const order = preset.order_checked ? "已按图像核对采集顺序。" :
         `请核对采集顺序，左预览应对应从相机背面看过去的${preset.reversed ? "右" : "左"}侧镜头。`;
       hint.textContent = `内置标定适用于原相机组件，采集分辨率 ${size}。${order}`;
-    } else {
+    } else if (!hardware.shared()) {
       hint.textContent = "请选择两台不同的相机，连接后遮住一侧镜头核对左右顺序。";
     }
     if (cstate === "running") {

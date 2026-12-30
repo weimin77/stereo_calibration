@@ -164,11 +164,15 @@ def enumerate_devices(refresh: bool = False, root: Path | None = None) -> tuple[
         direct = windows_cameras(exe)
         devices = [{"id": key, "label": label, "kind": "dshow"}
                    for key, (label, _) in direct.items()]
+        # 只用于下拉框推荐。实际拼接尺寸必须再次核对驱动报告。
+        for device in devices:
+            if "vid_1bcf&pid_0b15" in direct[device["id"]][1].lower():
+                device["sbs_hint"] = True
         if not exe:
             diag["hint"] = ("缺少相机采集组件，请重新完整解压程序。" if portable else
                             "未找到 Windows FFmpeg，请检查数据目录中的 windows_ffmpeg.txt。")
-        elif len(devices) < 2:
-            diag["hint"] = "请确认 Windows 已识别两台相机，然后刷新设备。"
+        elif not devices:
+            diag["hint"] = "请确认 Windows 已识别相机，然后刷新设备。"
         elif len(devices) > 2:
             diag["hint"] = "检测到多台相机，请确认左右设备并检查预览。"
         diag["camera_count"] = len(devices)

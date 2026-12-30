@@ -38,13 +38,13 @@ from .camera import (
     enumerate_devices,
 )
 from .checkerboard import Detection, annotate_frame, detect_in_image
-from .config import CAMERA_FIELDS, AppConfig, ConfigStore, data_root, validate_update
+from .config import CAMERA_FIELDS, AppConfig, ConfigStore, capture_root, data_root, validate_update
 from .isp import enhance
 from .portable import bundled_rig, check_capture_order
 from .samples import SampleStore
-from .windows_camera import WindowsCameraStream
+from .windows_camera import SideBySideStream, WindowsCameraStream
 from .windows_controls import LABELS, DriverError, driver_controls
-from .windows_devices import common_modes, ffmpeg_path, windows_cameras
+from .windows_devices import common_modes, ffmpeg_path, sbs_modes, windows_cameras
 
 DETECT_INTERVAL_S = 0.10       # 检测最多 10 组/秒，独立于相机和预览
 PREVIEW_MAX_DIM = 960
@@ -132,8 +132,9 @@ class CalibrationSession:
         self.root = Path(root) if root is not None else data_root()
         self.root.mkdir(parents=True, exist_ok=True)
         self.config_store = ConfigStore(self.root)
-        self.store = SampleStore(self.root)
-        self.results_dir = self.root / "results"
+        profile = capture_root(self.root, self.get_config())
+        self.store = SampleStore(profile)
+        self.results_dir = profile / "results"
         self._rig_hub = VirtualRigHub()
 
         self._lock = threading.RLock()
@@ -191,7 +192,7 @@ class CalibrationSession:
         self._thread.start()
         if self._auto_connect_virtual:
             try:
-                self.connect({"left_device": "virtual:left", "right_device": "virtual:right"})
+                self.connect({"camera_layout": "dual", "left_device": "virtual:left", "right_device": "virtual:right"})
             except Exception:
                 pass
 
@@ -204,7 +205,7 @@ class CalibrationSession:
     def _load_persisted_result(self) -> None:
         result = load_result(self.results_dir)
         if result is None:
-            if self._auto_connect_virtual or self.store.count():
+            if self._auto_connect_virtual or self.store.count() or self.results_dir.parent != self.root:
                 return
             preset = bundled_rig()
             if not preset:
@@ -260,7 +261,7 @@ class CalibrationSession:
             cam_connected = any(
                 cam is not None and cam.is_active() for cam in self._cameras.values()
             )
-        if cam_connected:
+        if cam_connected or cur.camera_layout == "sbs" or update.get("camera_layout") == "sbs":
             changed_cam = any(
                 k in update and update[k] != getattr(cur, k) for k in CAMERA_FIELDS
             )
@@ -298,11 +299,13 @@ class CalibrationSession:
         cfg = self.config_store.get()
         return cfg.board_cols, cfg.board_rows, cfg.square_size_mm
 
-    def camera_modes(self, left: str, right: str) -> list[dict]:
+    def camera_modes(self, left: str, right: str, layout: str = "dual") -> list[dict]:
         exe = ffmpeg_path(self.root)
         devices = windows_cameras(exe)
-        if left == right or left not in devices or right not in devices:
-            raise SessionError("请刷新设备并选择两台不同的 Windows 直连相机")
+        if layout == "sbs" and left == right and left in devices:
+            return sbs_modes(exe, devices[left][1])
+        if layout != "dual" or left == right or left not in devices or right not in devices:
+            raise SessionError("请刷新设备并核对相机和采集方式")
         return common_modes(exe, devices[left][1], devices[right][1])
 
     def camera_controls(self, payload: dict | None = None) -> dict:
@@ -310,7 +313,7 @@ class CalibrationSession:
             cameras = self._cameras
             if not all(isinstance(cam, WindowsCameraStream) and cam.status()["connected"]
                        for cam in cameras.values()):
-                raise SessionError("请先连接两台 Windows 直连相机并等待画面就绪", 409)
+                raise SessionError("请先连接 Windows 直连相机并等待画面就绪", 409)
             connection = {side: cam.control_id for side, cam in cameras.items()}
             changes = None
             if payload is not None:
@@ -320,7 +323,10 @@ class CalibrationSession:
                     raise SessionError("请指定要修改的硬件参数")
                 changes = payload["changes"]
             try:
-                controls = driver_controls({k: c.path for k, c in cameras.items()}, changes)
+                paths = {k: c.path for k, c in cameras.items()}
+                if isinstance(cameras["left"], SideBySideStream):
+                    del paths["right"]  # 拼接设备只有一组硬件控制
+                controls = driver_controls(paths, changes)
             except DriverError as exc:
                 raise SessionError(str(exc), 503) from exc
             if any(cam.status()["control_id"] != connection[k] for k, cam in cameras.items()):
@@ -336,8 +342,11 @@ class CalibrationSession:
             left, right = cfg["left_device"], cfg["right_device"]
             result = self._calib["result"]
             bundled = result and result.get("bundled")
-            if left in devices and right in devices and left != right:
-                self.connect({"left_device": left, "right_device": right})
+            if left in devices and right in devices and (left != right or cfg["camera_layout"] == "sbs"):
+                payload = {"left_device": left, "right_device": right}
+                if cfg["camera_layout"] == "sbs":
+                    payload["camera_layout"] = "sbs"
+                self.connect(payload)
                 if bundled:
                     self._verify_portable_order(left, right, result)
                 return
@@ -394,7 +403,7 @@ class CalibrationSession:
         )
         self.disconnect_cameras()
         try:
-            for stream in streams.values():
+            for stream in dict.fromkeys(streams.values()):
                 stream.start()
             deadline = time.monotonic() + RAW_START_TIMEOUT_S
             while time.monotonic() < deadline:
@@ -402,10 +411,10 @@ class CalibrationSession:
                     return
                 time.sleep(0.05)
         except Exception:
-            for stream in streams.values():
+            for stream in dict.fromkeys(streams.values()):
                 stream.stop()
             raise
-        for stream in streams.values():
+        for stream in dict.fromkeys(streams.values()):
             stream.stop()
         reason = "YUY2 未能获取双目画面，未保存此配置。"
         if restore:
@@ -422,6 +431,10 @@ class CalibrationSession:
         if not cam_update:
             raise SessionError("缺少相机配置参数", 400)
         merged = validate_update({**self.get_config(), **cam_update})
+        profile = capture_root(self.root, merged)
+        switch = profile != self.results_dir.parent
+        if switch and self._calib["state"] == "running":
+            raise SessionError("标定过程中不能切换样本库", 409)
         if any(merged[f"{side}_device"].startswith("usbip:") for side in ("left", "right")):
             raise SessionError("此设备配置已失效，请刷新设备并重新选择相机")
         browser = [merged[f"{side}_device"].startswith("browser:") for side in ("left", "right")]
@@ -434,27 +447,50 @@ class CalibrationSession:
             exe = ffmpeg_path(self.root)
             direct = windows_cameras(exe)
             if len(direct_ids) != 2 or not all(device in direct for device in direct_ids):
-                raise SessionError("请刷新设备并选择两台可用的 Windows 直连相机")
-            if merged["driver_fps"] or merged["capture_format"] != "mjpeg":
-                modes = common_modes(exe, *(direct[key][1] for key in direct_ids))
+                raise SessionError("所选 Windows 相机不可用，请刷新设备")
+            shared = merged["camera_layout"] == "sbs"
+            if shared or merged["driver_fps"] or merged["capture_format"] != "mjpeg":
+                modes = (sbs_modes(exe, direct[direct_ids[0]][1]) if shared else
+                         common_modes(exe, *(direct[key][1] for key in direct_ids)))
                 size = f"{merged['width']}x{merged['height']}"
                 if not any(m["format"] == merged["capture_format"] and m["size"] == size
                            and merged["driver_fps"] in (0, *m["rates"]) for m in modes):
-                    raise SessionError("两台相机未报告此采集格式、分辨率或驱动帧率，请刷新设备")
-            for side in ("left", "right"):
-                device = merged[f"{side}_device"]
-                streams[side] = WindowsCameraStream(
-                    side, device, merged["width"], merged["height"], merged["fps"],
+                    raise SessionError("相机未报告此采集格式、分辨率或驱动帧率，请刷新设备")
+            if shared:
+                device = direct_ids[0]
+                source = SideBySideStream(
+                    "sbs", device, 2 * merged["width"], merged["height"], merged["fps"],
                     exe, direct[device][1], merged["capture_format"], merged["driver_fps"],
                 )
+                streams = {"left": source, "right": source}
+            else:
+                for side in ("left", "right"):
+                    device = merged[f"{side}_device"]
+                    streams[side] = WindowsCameraStream(
+                        side, device, merged["width"], merged["height"], merged["fps"],
+                        exe, direct[device][1], merged["capture_format"], merged["driver_fps"],
+                    )
             if merged["capture_format"] == "yuyv422":
                 self._start_raw_pair(streams)
         else:
             cam_update.update(capture_format="mjpeg", driver_fps=0)
         try:
-            new_cfg = self.config_store.update(cam_update)
+            with self._capture_lock, self._lock:
+                if switch and self._calib["state"] == "running":
+                    raise SessionError("标定过程中不能切换样本库", 409)
+                store = SampleStore(profile) if switch else self.store
+                new_cfg = self.config_store.update(cam_update)
+                if switch:
+                    self._reset_detection_locked()
+                    self._auto["enabled"] = False
+                    self._last_capture = self._last_capture_corners = None
+                    self._rectify_cache = self.bundled_precision = None
+                    self.store = store
+                    self.results_dir = profile / "results"
+                    self._calib.update(state="idle", result=None, error=None, progress=None, samples_version=None)
+                    self._load_persisted_result()
         except Exception:
-            for stream in streams.values():
+            for stream in dict.fromkeys(streams.values()):
                 stream.stop()
             raise
         self.disconnect_cameras()
@@ -487,7 +523,9 @@ class CalibrationSession:
                         side, device, new_cfg.width, new_cfg.height, new_cfg.fps
                     )
                 self._cameras[side] = stream
-                stream.start()
+            for stream in dict.fromkeys(self._cameras.values()):
+                if not stream.is_active():
+                    stream.start()
             result = self.status()
             if all(browser):
                 self._browser_token = secrets.token_urlsafe()
@@ -532,7 +570,7 @@ class CalibrationSession:
             self._reset_detection_locked()
             self._auto["enabled"] = False
             self._auto["stable_count"] = 0
-        for cam in cams:
+        for cam in dict.fromkeys(cams):
             try:
                 cam.stop()
             except Exception:
@@ -556,7 +594,10 @@ class CalibrationSession:
         with self._preview_locks[side]:
             with self._lock:
                 cam = self._cameras[side]
-                frame = cam.latest() if cam is not None else None
+                if isinstance(cam, SideBySideStream):
+                    frame = cam.latest_pair()[0 if side == "left" else 1]
+                else:
+                    frame = cam.latest() if cam is not None else None
                 if frame is None:
                     return None
                 cached = self._stream_jpeg.get(side)
@@ -577,7 +618,10 @@ class CalibrationSession:
         out = {}
         for side in ("left", "right"):
             cam = self._cameras.get(side)
-            out[side] = cam.status() if cam is not None else _camera_default(side, cfg)
+            if isinstance(cam, SideBySideStream):
+                out[side] = cam.eye_status(side)
+            else:
+                out[side] = cam.status() if cam is not None else _camera_default(side, cfg)
         return out
 
     # ------------------------------------------------------------------
@@ -604,10 +648,12 @@ class CalibrationSession:
             processed = self._processed
             last_detect = self._last_detect_time
             cfg = self.config_store.get()
-            frames = {
-                side: (cams[side].latest() if cams[side] is not None else None)
-                for side in ("left", "right")
-            }
+            shared = isinstance(cams["left"], SideBySideStream)
+            if shared:
+                left, right = cams["left"].latest_pair()
+                frames = {"left": left, "right": right}
+            else:
+                frames = {side: cam.latest() if cam is not None else None for side, cam in cams.items()}
 
         pending: list[str] = []
         now = time.monotonic()
@@ -623,6 +669,8 @@ class CalibrationSession:
             pending.append(side)
 
         # 只有一个相机有新帧时，短暂等待另一侧新帧到达，尽量让左右画面同批处理
+        if shared and len(pending) != 2:
+            return
         if len(pending) == 1 and cams["left"] is not None and cams["right"] is not None:
             other = "right" if pending[0] == "left" else "left"
             other_cam = cams[other]
@@ -658,6 +706,7 @@ class CalibrationSession:
                 "width": w,
                 "height": h,
                 "batch": -1,
+                "store": self.store,
             }
             last_detect[side] = detect_started
 
@@ -796,6 +845,8 @@ class CalibrationSession:
 
     def _capture_from_entries(self, L: dict, R: dict) -> dict:
         with self._capture_lock:
+            if L["store"] is not self.store or R["store"] is not self.store:
+                raise SessionError("相机已切换，请重新采集", 409)
             cfg = self.config_store.get()
             if abs(L["ts"] - R["ts"]) * 1000.0 > cfg.max_sync_diff_ms:
                 raise SessionError("左右帧时间差过大，无法配对保存", 409)
@@ -878,8 +929,8 @@ class CalibrationSession:
             update["rectify_alpha"] = data["rectify_alpha"]
         if update:
             self.config_store.update(update)
-        cfg = self.config_store.get()
         with self._lock:
+            cfg = self.config_store.get()
             if self._calib["state"] == "running":
                 raise SessionError("标定正在进行中，请稍候", 409)
             samples = self.store.list()
@@ -917,6 +968,7 @@ class CalibrationSession:
                 samples, self.store, cfg, progress_cb=progress,
                 fix_intrinsics=cfg.fix_intrinsics, alpha=cfg.rectify_alpha, use_k3=cfg.use_k3,
             )
+            result["camera_layout"] = cfg.camera_layout
             save_result(result, self.results_dir)
             with self._lock:
                 if self._calib["job_id"] != job_id:
@@ -1029,8 +1081,8 @@ class CalibrationSession:
     # 状态汇总
     # ------------------------------------------------------------------
     def status(self) -> dict:
-        cfg = self.config_store.get()
         with self._lock:
+            cfg = self.config_store.get()
             cams = self._cameras_status_locked(cfg)
             now = time.monotonic()
             detections = {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -60,6 +61,7 @@ class AppConfig:
     board_cols: int = 9
     board_rows: int = 6
     square_size_mm: float = 25.0
+    camera_layout: str = "dual"
     left_device: str = "0"
     right_device: str = "1"
     width: int = 640
@@ -82,8 +84,16 @@ class AppConfig:
         return asdict(self)
 
 
-CAMERA_FIELDS = ("left_device", "right_device", "width", "height", "fps", "capture_format", "driver_fps")
+CAMERA_FIELDS = ("camera_layout", "left_device", "right_device", "width", "height", "fps", "capture_format", "driver_fps")
 BOARD_FIELDS = ("board_cols", "board_rows", "square_size_mm")
+
+
+def capture_root(root: Path, cfg: dict) -> Path:
+    """保留双独立相机的原有目录。拼接设备按设备路径和单目尺寸隔离。"""
+    if cfg["camera_layout"] == "dual":
+        return root
+    key = hashlib.sha256(cfg["left_device"].encode()).hexdigest()[:24]
+    return root / "sbs" / key / f"{cfg['width']}x{cfg['height']}"
 
 
 def _to_int(value, name: str, lo: int, hi: int) -> int:
@@ -119,6 +129,12 @@ def _to_bool(value, name: str) -> bool:
     raise ValueError(f"{name} 必须是布尔值")
 
 
+def _camera_layout(value: str) -> str:
+    if value not in ("dual", "sbs"):
+        raise ValueError("请选择双独立相机或单设备左右拼接")
+    return value
+
+
 def _capture_format(value: str) -> str:
     if value not in ("mjpeg", "yuyv422"):
         raise ValueError("采集格式仅支持 MJPEG 或 YUY2")
@@ -139,6 +155,7 @@ def validate_update(data: dict) -> dict:
         "board_cols": lambda v: _to_int(v, "棋盘格内角点列数", 3, 20),
         "board_rows": lambda v: _to_int(v, "棋盘格内角点行数", 3, 20),
         "square_size_mm": lambda v: _to_float(v, "方格边长(mm)", 0.1, 1000.0),
+        "camera_layout": _camera_layout,
         "left_device": lambda v: _device(v, "左相机"),
         "right_device": lambda v: _device(v, "右相机"),
         "width": lambda v: _to_int(v, "图像宽度", 160, 4096),
@@ -165,8 +182,13 @@ def validate_update(data: dict) -> dict:
     if "width" in out and "height" in out:
         if out["width"] % 2 or out["height"] % 2:
             raise ValueError("图像宽度和高度必须为偶数")
-    if "left_device" in out and "right_device" in out and out["left_device"] == out["right_device"]:
-        raise ValueError("左右相机不能选择同一个设备")
+    if "left_device" in out and "right_device" in out:
+        same = out["left_device"] == out["right_device"]
+        if out.get("camera_layout") == "sbs":
+            if not same or not out["left_device"].startswith("dshow:"):
+                raise ValueError("左右拼接需要选择同一台 Windows 直连双目相机")
+        elif same:
+            raise ValueError("左右相机不能选择同一个设备")
     return out
 
 

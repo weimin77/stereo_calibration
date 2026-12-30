@@ -539,6 +539,8 @@ def prepare_stereo_vision(result: dict, *, allow_swap: bool) -> tuple[str, bool]
     storage.write("image_width", size[0])
     storage.write("image_height", size[1])
     storage.write("length_unit", "m")
+    if "camera_layout" in result:
+        storage.write("camera_layout", result["camera_layout"])
     for key, matrix in matrices.items():
         storage.write(key, matrix)
     return storage.releaseAndGetString(), swapped

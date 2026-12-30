@@ -44,6 +44,17 @@
       </div>
       <div class="form-grid">
         <label class="field">
+          <span>采集方式</span>
+          <select id="cfg-layout">
+            <option value="dual">两台独立相机</option>
+            <option value="sbs">单设备双目（左右拼接）</option>
+          </select>
+        </label>
+        <label class="field hidden">
+          <span>双目相机设备</span>
+          <select id="cfg-sbs-device"></select>
+        </label>
+        <label class="field">
           <span>左相机设备</span>
           <select id="cfg-left-device"></select>
         </label>
@@ -61,7 +72,7 @@
           </label>
         </div>
         <label class="field">
-          <span>分辨率</span>
+          <span id="cfg-resolution-label">分辨率</span>
           <select id="cfg-resolution">
             <option value="640x480">640 × 480</option>
             <option value="800x600">800 × 600</option>

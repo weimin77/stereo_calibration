@@ -138,3 +138,29 @@ class WindowsCameraStream(CameraStream):
             if not self._stop.is_set():
                 self._set_state("reconnecting", "请在其他工作台点「断开」，关闭占用相机的程序。仍未出图请检查采集格式、分辨率和驱动帧率。")
                 self._stop.wait(2)
+
+
+class SideBySideStream(WindowsCameraStream):
+    """两眼共享一个 DirectShow 采集线程。调用方在会话锁内取整对图像。"""
+
+    _pair = None
+
+    def latest_pair(self):
+        frame = self.latest()
+        if frame is None:
+            self._pair = None
+            return None, None
+        if self._pair is None or self._pair[0].seq != frame.seq:
+            # 切片带有合帧的行跨度。原生匹配库要求每只眼都是连续的 BGR 数组。
+            mid = self.requested_width // 2
+            self._pair = tuple(
+                Frame(np.ascontiguousarray(eye), frame.timestamp, frame.seq)
+                for eye in (frame.image[:, :mid], frame.image[:, mid:])
+            )
+        return self._pair
+
+    def eye_status(self, side):
+        info = self.status()
+        info.update(side=side, shared=True, width=info["width"] // 2,
+                    requested_width=self.requested_width // 2)
+        return info
